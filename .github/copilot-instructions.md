@@ -85,7 +85,12 @@ pods-ai/
 ## Coding Conventions
 
 Follow the coding conventions documented in [CONTRIBUTING.md](../CONTRIBUTING.md).
-When reviewing code, ensure it follows those coding conventions.
+
+During pull request review:
+
+- Check for violations of the rules documented in [CONTRIBUTING.md](../CONTRIBUTING.md).
+- Leave a review comment on the first violation you detect in each file.
+- Treat these conventions as required, not optional.
 
 ## pods-ai Pipeline
 
