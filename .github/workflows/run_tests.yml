@@ -38,6 +38,7 @@ jobs:
               - 'output/csv/**'
               - 'tests/**'
               - 'src/**'
+              - 'external/orca-hls-utils'
               - '.github/workflows/run_tests.yml'
               - '!**/*.md'
 
@@ -53,7 +54,7 @@ jobs:
 
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -80,7 +81,7 @@ jobs:
         uses: fkirc/skip-duplicate-actions@b974a9395958c231af965b70070979a577efa578  # v5.3.2
         with:
           cancel_others: 'false'
-          paths: '["requirements.txt", "requirements-onnx.txt", "output/csv/**", "tests/**", "src/**", ".github/workflows/run_tests.yml"]'
+          paths: '["requirements.txt", "requirements-onnx.txt", "output/csv/**", "tests/**", "src/**", "external/orca-hls-utils", ".github/workflows/run_tests.yml"]'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: steps.skip_check.outputs.should_skip != 'true'
@@ -184,7 +185,7 @@ jobs:
         uses: fkirc/skip-duplicate-actions@b974a9395958c231af965b70070979a577efa578  # v5.3.2
         with:
           cancel_others: 'false'
-          paths: '["requirements.txt", "requirements-onnx.txt", "output/csv/**", "tests/**", "src/**", ".github/workflows/run_tests.yml"]'
+          paths: '["requirements.txt", "requirements-onnx.txt", "output/csv/**", "tests/**", "src/**", "external/orca-hls-utils", ".github/workflows/run_tests.yml"]'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: steps.skip_check.outputs.should_skip != 'true'

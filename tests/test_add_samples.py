@@ -4,10 +4,9 @@
 
 import csv
 import io
+import json
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,15 +18,13 @@ from audio_utils import (
 )
 from add_samples import (
     DEFAULT_MODEL_PATH,
-    DEFAULT_OUTPUT_DIR,
-    HOP_DURATION,
-    SEGMENT_DURATION,
     add_testing_60s_sample,
     add_training_3s_samples,
     get_segment_prediction,
     lookup_detection_in_csv,
     main as add_samples_main,
     parse_node_and_timestamp_from_filename,
+    parse_uri,
     split_wav_into_segments,
 )
 
@@ -116,6 +113,44 @@ class TestFormatTimestampPacific:
         assert result is None
 
 
+def test_parse_uri_returns_correct_timestamp():
+    """URI timestamps are converted to corrected local time."""
+    with patch("add_samples.get_node_name_from_slug", return_value="rpi_test"):
+        node_name, timestamp = parse_uri(
+            "https://live.orcasound.net/bouts/new/test?time=2025-01-01T08%3A00%3A00.000Z"
+        )
+
+    assert node_name == "rpi_test"
+    assert timestamp == "2025_01_01_00_00_02_PST"
+
+
+def test_detection_lookup_matches_corrected_manifest_timestamp(tmp_path):
+    detections_csv = tmp_path / "detections.csv"
+    with detections_csv.open("w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(
+            csv_file,
+            fieldnames=["NodeName", "StartTimestamp", "URI", "Description", "Notes", "Tags"],
+        )
+        writer.writeheader()
+        writer.writerow({
+            "NodeName": "rpi_sunset_bay",
+            "StartTimestamp": "2025_01_15_12_30_02_PST",
+            "URI": "https://example.com/orcasite-time",
+            "Description": "Existing detection",
+            "Notes": "fp_machine_only",
+            "Tags": "vessel",
+        })
+
+    result = lookup_detection_in_csv(
+        "rpi_sunset_bay",
+        "2025_01_15_12_30_02_PST",
+        str(detections_csv),
+    )
+
+    assert result is not None
+    assert result.uri == "https://example.com/orcasite-time"
+
+
 # ---------------------------------------------------------------------------
 # parse_node_and_timestamp_from_filename
 # ---------------------------------------------------------------------------
@@ -201,7 +236,7 @@ class TestSplitWavIntoSegments:
             segments = split_wav_into_segments(
                 wav_file="fake.wav",
                 node_name="rpi_orcasound_lab",
-                start_timestamp="2025_01_15_12_30_00_PST",
+                start_timestamp="2025_01_15_12_30_02_PST",
                 output_dir=tmp_path,
             )
 
@@ -313,15 +348,17 @@ class TestSplitWavIntoSegments:
         captured = capsys.readouterr()
         assert "Error" in captured.err
 
-    def test_skips_existing_segments(self, tmp_path, capsys):
-        """split_wav_into_segments should skip segments that already exist."""
+    def test_reextracts_existing_segment_without_metadata(self, tmp_path, capsys):
+        """A filename-only cache hit is unverified and must be re-extracted."""
         fake_probe = {"format": {"duration": "3.0"}}
-        # Pre-create the expected output file.
         existing = tmp_path / "rpi-orcasound-lab_2025_01_15_12_30_00_PST.wav"
         existing.write_bytes(b"existing")
 
+        def fake_run(*args, **kwargs):
+            existing.write_bytes(b"re-extracted")
+
         with patch("add_samples.ffmpeg.probe", return_value=fake_probe), \
-             patch("add_samples.ffmpeg.run") as mock_run:
+             patch("add_samples.ffmpeg.run", side_effect=fake_run) as mock_run:
 
             segments = split_wav_into_segments(
                 wav_file="fake.wav",
@@ -330,11 +367,156 @@ class TestSplitWavIntoSegments:
                 output_dir=tmp_path,
             )
 
-        # ffmpeg.run should not be called for an already-existing segment.
-        mock_run.assert_not_called()
+        mock_run.assert_called_once()
         assert len(segments) == 1
+        assert existing.read_bytes() == b"re-extracted"
+        assert existing.with_name(f"{existing.name}.unverified").read_bytes() == b"existing"
+        assert existing.with_name(f"{existing.name}.metadata.json").is_file()
         captured = capsys.readouterr()
-        assert "Skipping" in captured.out
+        assert "Saved" in captured.out
+
+    @pytest.mark.parametrize(
+        "collision_timestamp",
+        ["2025_01_15_12_30_00_PST", "2025_01_15_12_30_02_PST"],
+    )
+    def test_rejects_input_that_collides_with_a_segment_path(
+        self, tmp_path, collision_timestamp
+    ):
+        """A colliding input is rejected before probing or modifying the source."""
+        source_path = tmp_path / f"rpi-orcasound-lab_{collision_timestamp}.wav"
+        original_contents = b"original source audio"
+        source_path.write_bytes(original_contents)
+
+        with patch("add_samples.ffmpeg.probe") as mock_probe:
+            with pytest.raises(ValueError, match="collides with an output segment path"):
+                split_wav_into_segments(
+                    wav_file=str(source_path),
+                    node_name="rpi_orcasound_lab",
+                    start_timestamp="2025_01_15_12_30_00_PST",
+                    output_dir=tmp_path,
+                )
+
+        mock_probe.assert_not_called()
+        assert source_path.read_bytes() == original_contents
+        assert not source_path.with_name(f"{source_path.name}.unverified").exists()
+
+    def test_cleans_partial_output_and_metadata_when_extraction_fails(self, tmp_path):
+        """A failed ffmpeg run must not leave an output or stale sidecar metadata."""
+        source_path = tmp_path / "source.wav"
+        source_path.write_bytes(b"source audio")
+        output_dir = tmp_path / "segments"
+        out_path = output_dir / "rpi-orcasound-lab_2025_01_15_12_30_00_PST.wav"
+        metadata_path = out_path.with_name(f"{out_path.name}.metadata.json")
+        output_dir.mkdir()
+        metadata_path.write_text("stale metadata", encoding="utf-8")
+
+        def failing_run(*_args, **_kwargs):
+            out_path.write_bytes(b"partial output")
+            raise RuntimeError("ffmpeg failed")
+
+        with patch("add_samples.ffmpeg.probe", return_value={"format": {"duration": "3.0"}}), \
+             patch("add_samples.ffmpeg.run", side_effect=failing_run):
+            segments = split_wav_into_segments(
+                wav_file=str(source_path),
+                node_name="rpi_orcasound_lab",
+                start_timestamp="2025_01_15_12_30_00_PST",
+                output_dir=output_dir,
+            )
+
+        assert segments == []
+        assert not out_path.exists()
+        assert not metadata_path.exists()
+
+    def test_source_id_reuses_cache_across_temporary_source_paths(self, tmp_path):
+        """Stable source identities cache segments across ephemeral WAV paths."""
+        fake_probe = {"format": {"duration": "3.0"}}
+        wav_one = tmp_path / "first" / "download.wav"
+        wav_two = tmp_path / "second" / "download.wav"
+        wav_one.parent.mkdir()
+        wav_two.parent.mkdir()
+        wav_one.write_bytes(b"source one")
+        wav_two.write_bytes(b"source two")
+        output_dir = tmp_path / "segments"
+        source_id = "orcasite:rpi_orcasound_lab:2025-01-15T20:30:00+00:00"
+
+        def fake_run(*args, **kwargs):
+            segment_path = output_dir / (
+                "rpi-orcasound-lab_2025_01_15_12_30_00_PST.wav"
+            )
+            segment_path.write_bytes(b"cached segment")
+
+        with patch("add_samples.ffmpeg.probe", return_value=fake_probe), \
+             patch("add_samples.ffmpeg.run", side_effect=fake_run) as mock_run:
+            first_segments = split_wav_into_segments(
+                wav_file=str(wav_one),
+                node_name="rpi_orcasound_lab",
+                start_timestamp="2025_01_15_12_30_00_PST",
+                output_dir=output_dir,
+                source_id=source_id,
+            )
+            second_segments = split_wav_into_segments(
+                wav_file=str(wav_two),
+                node_name="rpi_orcasound_lab",
+                start_timestamp="2025_01_15_12_30_00_PST",
+                output_dir=output_dir,
+                source_id=source_id,
+            )
+
+        mock_run.assert_called_once()
+        assert first_segments == second_segments
+        metadata_path = first_segments[0][0].with_name(
+            f"{first_segments[0][0].name}.metadata.json"
+        )
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        assert metadata["source"] == {"source_id": source_id}
+
+    @pytest.mark.parametrize(
+        ("metadata_key", "metadata_value"),
+        [
+            ("source", {"uri": "https://example.org/other"}),
+            ("start_offset_seconds", 99),
+        ],
+    )
+    def test_reextracts_when_cached_source_or_offset_metadata_differs(
+        self, tmp_path, metadata_key, metadata_value
+    ):
+        fake_probe = {"format": {"duration": "3.0"}}
+        existing = tmp_path / "rpi-orcasound-lab_2025_01_15_12_30_00_PST.wav"
+
+        def fake_run(*args, **kwargs):
+            existing.write_bytes(b"fresh segment")
+
+        with patch("add_samples.ffmpeg.probe", return_value=fake_probe), \
+             patch("add_samples.ffmpeg.run", side_effect=fake_run) as mock_run:
+            split_wav_into_segments(
+                wav_file="fake.wav",
+                node_name="rpi_orcasound_lab",
+                start_timestamp="2025_01_15_12_30_00_PST",
+                output_dir=tmp_path,
+                source_uri="https://example.org/source",
+            )
+            metadata_path = existing.with_name(f"{existing.name}.metadata.json")
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata[metadata_key] = metadata_value
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            split_wav_into_segments(
+                wav_file="fake.wav",
+                node_name="rpi_orcasound_lab",
+                start_timestamp="2025_01_15_12_30_00_PST",
+                output_dir=tmp_path,
+                source_uri="https://example.org/source",
+            )
+            split_wav_into_segments(
+                wav_file="fake.wav",
+                node_name="rpi_orcasound_lab",
+                start_timestamp="2025_01_15_12_30_00_PST",
+                output_dir=tmp_path,
+                source_uri="https://example.org/source",
+            )
+
+        assert mock_run.call_count == 2
+        assert existing.read_bytes() == b"fresh segment"
+        assert existing.with_name(f"{existing.name}.unverified").exists()
 
     def test_output_dir_is_created(self, tmp_path):
         """split_wav_into_segments should create the output directory if needed."""
@@ -433,13 +615,13 @@ class TestAddSamples:
 
     def _fake_split(self, tmp_path):
         """Return a fake segments list with two pre-created files."""
-        seg1 = tmp_path / "rpi-orcasound-lab_2025_01_15_12_30_00_PST.wav"
-        seg2 = tmp_path / "rpi-orcasound-lab_2025_01_15_12_30_02_PST.wav"
+        seg1 = tmp_path / "rpi-orcasound-lab_2025_01_15_12_30_02_PST.wav"
+        seg2 = tmp_path / "rpi-orcasound-lab_2025_01_15_12_30_04_PST.wav"
         seg1.write_bytes(b"")
         seg2.write_bytes(b"")
         return [
-            (seg1, "2025_01_15_12_30_00_PST"),
-            (seg2, "2025_01_15_12_30_02_PST"),
+            (seg1, "2025_01_15_12_30_02_PST"),
+            (seg2, "2025_01_15_12_30_04_PST"),
         ]
 
     def test_returns_list_of_dicts_with_manual_samples_format(self, tmp_path):
@@ -459,7 +641,7 @@ class TestAddSamples:
             results = add_training_3s_samples(
                 wav_file="fake.wav",
                 node_name="rpi_orcasound_lab",
-                start_timestamp="2025_01_15_12_30_00_PST",
+                start_timestamp="2025_01_15_12_30_02_PST",
                 output_dir=str(tmp_path),
                 model_path="/path/to/model",
             )
@@ -469,11 +651,76 @@ class TestAddSamples:
             assert isinstance(row, dict)
             assert row["Category"] == "water"
             assert row["NodeName"] == "rpi_orcasound_lab"
-            assert row["StartTimestamp"] in ["2025_01_15_12_30_00_PST", "2025_01_15_12_30_02_PST"]
+            assert row["StartTimestamp"] in ["2025_01_15_12_30_02_PST", "2025_01_15_12_30_04_PST"]
             assert row["URI"] == "https://example.com/test"
             assert row["Description"] == ""
             assert row["Notes"] == "manual"
             assert row["Confidence"] == "92.0"  # Confidence is percentage string (0.92 * 100 = 92.0)
+
+    def test_training_timestamp_is_two_seconds_after_uri_time(self, tmp_path):
+        segment_path = tmp_path / "rpi-test_2025_01_01_00_00_02_PST.wav"
+        segment_path.write_bytes(b"")
+        mock_model = MagicMock()
+        mock_model.predict.return_value = {
+            "global_prediction_label": "water",
+            "global_confidence": 0.92,
+        }
+
+        with patch(
+            "add_samples.split_wav_into_segments",
+            return_value=[(segment_path, "2025_01_01_00_00_02_PST")],
+        ), patch("add_samples.lookup_detection_in_csv", return_value=None), patch(
+            "add_samples.get_node_slug", return_value="test"
+        ):
+            rows = add_training_3s_samples(
+                wav_file="fake.wav",
+                node_name="rpi_test",
+                start_timestamp="2025_01_01_00_00_02_PST",
+                output_dir=str(tmp_path),
+                model=mock_model,
+            )
+
+        assert rows[0]["StartTimestamp"] == "2025_01_01_00_00_02_PST"
+        assert rows[0]["URI"] == (
+            "https://live.orcasound.net/bouts/new/test?time=2025-01-01T08%3A00%3A00.000Z"
+        )
+
+    def test_uri_download_uses_corrected_timestamp(self, tmp_path):
+        corrected_timestamp = "2025_01_01_00_00_02_PST"
+        segment_path = tmp_path / f"rpi-test_{corrected_timestamp}.wav"
+        segment_path.write_bytes(b"")
+        mock_model = MagicMock()
+        mock_model.predict.return_value = {
+            "global_prediction_label": "water",
+            "global_confidence": 0.92,
+        }
+
+        with patch("add_samples.get_node_name_from_slug", return_value="rpi_test"), patch(
+            "audio_utils.download_audio_from_start_utc", return_value="fake.wav"
+        ) as mock_download, patch(
+            "add_samples.split_wav_into_segments",
+            return_value=[(segment_path, corrected_timestamp)],
+        ) as mock_split, patch("add_samples.lookup_detection_in_csv", return_value=None), patch(
+            "add_samples.get_node_slug", return_value="test"
+        ):
+            source_uri = (
+                "https://live.orcasound.net/bouts/new/test?"
+                "time=2025-01-01T08%3A00%3A00.000Z"
+            )
+            rows = add_training_3s_samples(
+                uri=source_uri,
+                output_dir=str(tmp_path),
+                model=mock_model,
+            )
+
+        mock_download.assert_called_once()
+        assert mock_download.call_args.args[0] == "rpi_test"
+        assert mock_download.call_args.args[1] == datetime(
+            2025, 1, 1, 8, 0, 2, tzinfo=timezone.utc
+        )
+        assert mock_download.call_args.args[3] == 60
+        assert mock_split.call_args.kwargs["source_uri"] == source_uri
+        assert rows[0]["StartTimestamp"] == corrected_timestamp
 
     def test_default_model_path_is_used(self, tmp_path):
         """add_samples should use DEFAULT_MODEL_PATH when model_path is not provided."""
@@ -492,7 +739,7 @@ class TestAddSamples:
             add_training_3s_samples(
                 wav_file="fake.wav",
                 node_name="rpi_orcasound_lab",
-                start_timestamp="2025_01_15_12_30_00_PST",
+                start_timestamp="2025_01_15_12_30_02_PST",
                 output_dir=str(tmp_path),
             )
 
@@ -574,7 +821,7 @@ class TestAddSamples:
         assert [row["Category"] for row in results] == ["vessel", "resident"]
         captured = capsys.readouterr()
         assert "vessel,rpi_orcasound_lab,2025_01_15_12_30_00_PST" not in captured.out
-        assert "vessel,rpi_orcasound_lab,2025_01_15_12_30_02_PST" in captured.out
+        assert "vessel,rpi_orcasound_lab,2025_01_15_12_30_04_PST" in captured.out
 
     def test_printed_rows_are_valid_csv_with_special_description(self, tmp_path, capsys):
         """Printed CSV rows should remain valid when description contains commas/newlines."""
@@ -776,7 +1023,7 @@ class TestAddTesting60sSample:
              patch("add_samples.generate_uri", return_value="https://example.com/test"):
             row = add_testing_60s_sample(
                 node_name="rpi_orcasound_lab",
-                start_timestamp="2025_01_15_12_30_00_PST",
+                start_timestamp="2025_01_15_12_30_02_PST",
                 corrected_class="vessel",
                 fallback_description="fallback description",
                 fallback_notes="fallback notes",
@@ -785,7 +1032,7 @@ class TestAddTesting60sSample:
 
         mock_lookup.assert_called_once_with(
             "rpi_orcasound_lab",
-            "2025_01_15_12_30_00_PST",
+            "2025_01_15_12_30_02_PST",
             "output/csv/testing_60s_samples.csv",
         )
         assert row["Description"] == "from detections"
@@ -796,10 +1043,10 @@ class TestAddTesting60sSample:
     def test_uses_fallback_metadata_when_detection_missing(self):
         """Rows should use fallback description/notes/tags when detections.csv has no match."""
         with patch("add_samples.lookup_detection_in_csv", return_value=None), \
-             patch("add_samples.generate_uri", return_value="https://example.com/test"):
+             patch("add_samples.generate_uri", return_value="https://example.com/test") as mock_generate_uri:
             row = add_testing_60s_sample(
                 node_name="rpi_orcasound_lab",
-                start_timestamp="2025_01_15_12_30_00_PST",
+                start_timestamp="2025_01_15_12_30_02_PST",
                 corrected_class="vessel",
                 fallback_description="  fallback description  ",
                 fallback_notes="  fp_machine  ",
@@ -810,6 +1057,10 @@ class TestAddTesting60sSample:
         assert row["Notes"] == "fp_machine"
         assert row["Tags"] == "vessel"
         assert row["Category"] == "vessel"
+        assert row["StartTimestamp"] == "2025_01_15_12_30_02_PST"
+        mock_generate_uri.assert_called_once_with(
+            "rpi_orcasound_lab", "2025_01_15_12_30_00_PST"
+        )
 
 
 class TestMain:

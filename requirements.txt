@@ -1,6 +1,8 @@
 azure-cosmos
 pytest
 boto3
+beautifulsoup4
+tqdm
 ffmpeg-python
 ipython
 librosa>=0.10.0
@@ -14,7 +16,7 @@ pytz
 requests
 scipy
 soundfile
-setuptools>=84,<85
+setuptools>=74,<80
 spacy>=3.5.4
 fastai==1.0.61
 torch>=2.1.0

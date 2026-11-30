@@ -7,20 +7,21 @@ from io import StringIO
 from typing import List
 import argparse
 import csv
-import math
 import os
 import shutil
 import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import quote, urlparse, parse_qs
 
-import ffmpeg
-import m3u8
 from pytz import timezone
 import requests
 
 from add_samples import get_orcasite_feeds
-from audio_utils import format_timestamp_pacific, parse_timestamp_pacific
+from audio_utils import (
+    download_audio_from_start_utc,
+    format_timestamp_pacific,
+    parse_timestamp_pacific,
+)
 
 PACIFIC_TZ = timezone('America/Los_Angeles')
 N_SECONDS = 3  # Create 3-second wav files.
@@ -132,7 +133,7 @@ def _find_overlaps(rows: list[CSVRow], window_fn, label: str) -> list[str]:
 
     for node_name, windows in by_node.items():
         windows.sort(key=lambda item: item[0])
-        prev_start, prev_end, prev_row = windows[0]
+        _, prev_end, prev_row = windows[0]
         for curr_start, curr_end, curr_row in windows[1:]:
             if curr_start < prev_end:
                 overlaps.append(
@@ -140,7 +141,7 @@ def _find_overlaps(rows: list[CSVRow], window_fn, label: str) -> list[str]:
                     f"{prev_row.timestamp_pst} overlaps {curr_row.timestamp_pst}"
                 )
             if curr_end > prev_end:
-                prev_start, prev_end, prev_row = curr_start, curr_end, curr_row
+                prev_end, prev_row = curr_end, curr_row
     return overlaps
 
 
@@ -193,6 +194,40 @@ def _get_relative_wav_path(row: CSVRow) -> Path:
     return Path(row.category) / _get_wav_filename(row.node_name, row.timestamp_pst)
 
 
+def _audio_start_marker_path(wav_path: Path) -> Path:
+    return wav_path.with_name(f"{wav_path.name}.audio-start")
+
+
+def _has_audio_start_marker(wav_path: Path, audio_start: datetime) -> bool:
+    marker_path = _audio_start_marker_path(wav_path)
+    if not marker_path.is_file():
+        return False
+    try:
+        return marker_path.read_text(encoding="utf-8").strip() == format_timestamp_pacific(audio_start)
+    except OSError:
+        return False
+
+
+def _write_audio_start_marker(wav_path: Path, audio_start: datetime) -> None:
+    _audio_start_marker_path(wav_path).write_text(
+        format_timestamp_pacific(audio_start), encoding="utf-8"
+    )
+
+
+def _preserve_unverified_wav(wav_path: Path) -> None:
+    """Move an unverified WAV aside so it cannot be mistaken for the requested clip."""
+    preserved_path = wav_path.with_name(f"{wav_path.name}.unverified")
+    suffix = 1
+    while preserved_path.exists():
+        preserved_path = wav_path.with_name(f"{wav_path.name}.unverified.{suffix}")
+        suffix += 1
+    os.replace(wav_path, preserved_path)
+
+    marker_path = _audio_start_marker_path(wav_path)
+    if marker_path.exists():
+        os.replace(marker_path, _audio_start_marker_path(preserved_path))
+
+
 HUMPBACK_SIGNAL_WAV_PREFIX = "signals-humpback_"
 
 
@@ -206,7 +241,12 @@ def is_external_humpback_training_wav(relative_path: Path) -> bool:
     )
 
 
-def _copy_wav_from_cache_if_exists(expected_path: Path, output_root: Path, cache_root: Path | None) -> bool:
+def _copy_wav_from_cache_if_exists(
+    expected_path: Path,
+    output_root: Path,
+    cache_root: Path | None,
+    audio_start: datetime | None = None,
+) -> bool:
     """
     Copy a WAV file from cache_root into output_root if it exists there.
 
@@ -220,6 +260,8 @@ def _copy_wav_from_cache_if_exists(expected_path: Path, output_root: Path, cache
         return False
     source_path = cache_root / relative_path
     if not source_path.exists():
+        return False
+    if audio_start is not None and not _has_audio_start_marker(source_path, audio_start):
         return False
     expected_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source_path, expected_path)
@@ -240,8 +282,18 @@ def delete_stale_wavs(output_root: Path, expected_relative_paths: set[Path]) -> 
         if is_external_humpback_training_wav(relative_path):
             continue
         wav_path.unlink()
+        marker_path = _audio_start_marker_path(wav_path)
+        if marker_path.exists():
+            marker_path.unlink()
         print(f"Deleted stale wav: {wav_path}")
         deleted_count += 1
+
+    expected_marker_paths = {
+        Path(f"{relative_path}.audio-start") for relative_path in expected_relative_paths
+    }
+    for marker_path in output_root.rglob("*.wav.audio-start"):
+        if marker_path.relative_to(output_root) not in expected_marker_paths:
+            marker_path.unlink()
 
     for directory in sorted((path for path in output_root.rglob("*") if path.is_dir()), reverse=True):
         if directory == output_root:
@@ -357,8 +409,11 @@ def _generate_testing_uri(row: CSVRow, timestamp_pst: str) -> str:
     else:
         node_slug = _default_slug_from_node_name(row.node_name)
         base_uri = f"https://live.orcasound.net/bouts/new/{node_slug}"
-    timestamp_utc = parse_timestamp_pacific(timestamp_pst).astimezone(dt_timezone.utc)
-    encoded_time = quote(timestamp_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", safe="")
+    orcasite_timestamp_utc = (
+        parse_timestamp_pacific(timestamp_pst).astimezone(dt_timezone.utc)
+        - timedelta(seconds=AUDIO_OFFSET_SECONDS)
+    )
+    encoded_time = quote(orcasite_timestamp_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", safe="")
     return f"{base_uri}?time={encoded_time}"
 
 
@@ -525,6 +580,7 @@ def _get_corrected_detection_timestamp(node_name: str, detection_timestamp: date
         _CORRECTED_TIMESTAMP_CACHE[cache_key] = detection_timestamp
         return detection_timestamp
 
+    # Prior to the current epoch, detection timestamps were wrong and need to be corrected.
     from audio_utils import get_cached_folders
 
     folder_prefix = f"{node_name}/hls/"
@@ -556,13 +612,13 @@ def _get_corrected_detection_timestamp(node_name: str, detection_timestamp: date
 
 
 def _find_matching_detection(row: CSVRow) -> tuple[dict, str]:
-    """Find the best matching false-positive detection and return it plus the Orcasite-aligned timestamp.
+    """Find the best matching false-positive detection and return its corrected timestamp.
 
     Args:
         row: False-positive testing CSV row being validated.
 
     Returns:
-        Tuple of ``(detection, orcasite_timestamp_pst)`` for the matching 60-second detection.
+        Tuple of ``(detection, corrected_timestamp_pst)`` for the matching 60-second detection.
     """
     row_timestamp = parse_timestamp_pacific(row.timestamp_pst)
     normalized_description = _normalize_text(row.description)
@@ -570,7 +626,7 @@ def _find_matching_detection(row: CSVRow) -> tuple[dict, str]:
     last_candidate_count = 0
     last_start_date = row_timestamp
     last_end_date = row_timestamp
-    closest_orcasite_timestamp_pst = None
+    closest_corrected_timestamp_pst = None
     closest_reviewed_comments = None
     closest_reviewed_delta_seconds = None
 
@@ -597,31 +653,30 @@ def _find_matching_detection(row: CSVRow) -> tuple[dict, str]:
                 continue
 
             corrected_timestamp = _get_corrected_detection_timestamp(row.node_name, detection_timestamp)
-            orcasite_timestamp = corrected_timestamp - timedelta(seconds=AUDIO_OFFSET_SECONDS)
-            orcasite_end_timestamp = orcasite_timestamp + timedelta(seconds=ORCAHELLO_ORCASITE_WINDOW_SECONDS)
+            corrected_end_timestamp = corrected_timestamp + timedelta(seconds=ORCAHELLO_ORCASITE_WINDOW_SECONDS)
             delta_seconds = min(
-                abs((row_timestamp - orcasite_timestamp).total_seconds()),
-                abs((row_timestamp - orcasite_end_timestamp).total_seconds()),
+                abs((row_timestamp - corrected_timestamp).total_seconds()),
+                abs((row_timestamp - corrected_end_timestamp).total_seconds()),
             )
             if closest_reviewed_delta_seconds is None or delta_seconds < closest_reviewed_delta_seconds:
                 closest_reviewed_delta_seconds = delta_seconds
-                closest_orcasite_timestamp_pst = format_timestamp_pacific(orcasite_timestamp)
+                closest_corrected_timestamp_pst = format_timestamp_pacific(corrected_timestamp)
                 closest_reviewed_comments = comments
 
-            if orcasite_timestamp <= row_timestamp <= orcasite_end_timestamp:
-                seconds_from_start = (row_timestamp - orcasite_timestamp).total_seconds()
-                candidates.append((seconds_from_start, orcasite_timestamp, detection))
+            if corrected_timestamp <= row_timestamp <= corrected_end_timestamp:
+                seconds_from_start = (row_timestamp - corrected_timestamp).total_seconds()
+                candidates.append((seconds_from_start, corrected_timestamp, detection))
 
         last_candidate_count = len(candidates)
         if candidates:
-            _, orcasite_timestamp, detection = min(candidates, key=lambda item: item[0])
-            return detection, format_timestamp_pacific(orcasite_timestamp)
+            _, corrected_timestamp, detection = min(candidates, key=lambda item: item[0])
+            return detection, format_timestamp_pacific(corrected_timestamp)
 
     raise ValueError(
         f"Could not find matching OrcaHello false-positive detection for testing row {row!r} "
         f"(timestamp={row.timestamp_pst}, description={row.description!r}, "
         f"search_window={last_start_date.strftime('%m/%d/%Y')}..{last_end_date.strftime('%m/%d/%Y')}, "
-        f"candidates={last_candidate_count}, closest_orcasite_timestamp={closest_orcasite_timestamp_pst!r}, "
+        f"candidates={last_candidate_count}, closest_corrected_timestamp={closest_corrected_timestamp_pst!r}, "
         f"closest_comments={closest_reviewed_comments!r})."
     )
 
@@ -671,11 +726,10 @@ def validate_aligned_entries(testing_rows: list[CSVRow]) -> None:
 
 
 def validate_uri_timestamps(rows: list[CSVRow]) -> None:
-    """Verify that the timestamp encoded in each row URI matches the CSV StartTimestamp.
+    """Verify that the timestamp encoded in each row URI matches its Orcasite time.
 
     Args:
         rows: Parsed CSV rows to validate.
-
     Raises:
         ValueError: If any row's URI timestamp does not match the CSV timestamp or the URI cannot be parsed.
     """
@@ -692,7 +746,12 @@ def validate_uri_timestamps(rows: list[CSVRow]) -> None:
             )
             continue
 
-        if parse_timestamp_pacific(uri_timestamp_pst) != parse_timestamp_pacific(row.timestamp_pst):
+        uri_timestamp = parse_timestamp_pacific(uri_timestamp_pst)
+        row_timestamp = parse_timestamp_pacific(row.timestamp_pst)
+        difference = row_timestamp.astimezone(dt_timezone.utc) - uri_timestamp.astimezone(
+            dt_timezone.utc
+        )
+        if difference != timedelta(seconds=AUDIO_OFFSET_SECONDS):
             mismatches.append(
                 "Timestamp mismatch between CSV and URI:\n"
                 f"  csv: {row.node_name} {row.timestamp_pst}\n"
@@ -774,168 +833,52 @@ def download_audio_segment(
     timestamp_str: str,
     output_root: Path,
     cache_root: Path | None = None,
+    uri: str = "",
 ):
     """
     Download a 3-second audio segment for a detection and save it to the appropriate label directory.
 
-    This function implements a simplified version of DateRangeHLSStream logic to download
-    only a 3-second wav file instead of the full 60-second clip.
+    Uses the shared HLS downloader to retrieve and crop the requested audio.
 
     Parameters:
         category (str): The label/category for the detection (e.g., "resident", "transient").
         node_name (str): The node name (e.g., "rpi_sunset_bay").
         timestamp_str (str): The detection timestamp in Pacific time.
         output_root (Path): Root directory where label subdirectories and audio files will be saved.
+        uri (str): Orcasite URI associated with the manifest row.
     """
     label_dir = output_root / category
     label_dir.mkdir(parents=True, exist_ok=True)
     timestamp_pst = parse_timestamp_pacific(timestamp_str)
+    start_time = PACIFIC_TZ.normalize(timestamp_pst)
 
     # Check if the file already exists.
     wav_filename = _get_wav_filename(node_name, timestamp_str)
-    clipname = wav_filename.removesuffix(".wav")
     expected_path = label_dir / wav_filename
     if expected_path.exists():
-        print(f"Skipping (already exists): {expected_path}")
-        return
-    if _copy_wav_from_cache_if_exists(expected_path, output_root, cache_root):
-        return
-
-    from audio_utils import (
-        get_cached_folders,
-        get_folders_between_timestamp,
-        load_m3u8_with_retry,
-        get_difference_between_times_in_seconds,
-        download_from_url,
-    )
-
-    # Set up S3 bucket and folder information.
-    hydrophone_stream_url = 'https://s3-us-west-2.amazonaws.com/audio-orcasound-net/' + node_name
-    bucket_folder = hydrophone_stream_url.split("https://s3-us-west-2.amazonaws.com/")[1]
-    tokens = bucket_folder.split("/")
-    s3_bucket = tokens[0]
-    folder_name = tokens[1]
-    prefix = folder_name + "/hls/"
-
-    # Convert timestamps to unix time.
-    start_time = timestamp_pst
-    end_time = start_time + timedelta(seconds=N_SECONDS)
-    start_unix_time = int(start_time.timestamp())
-    end_unix_time = int(end_time.timestamp())
-
-    # Get all folders from S3 and filter by timestamp.
-    try:
-        # Use cached folders per node/bucket/prefix to avoid repeated S3 listing calls.
-        all_hydrophone_folders = get_cached_folders(s3_bucket, prefix=prefix)
-        print(f"Found {len(all_hydrophone_folders)} folders in total for {node_name}")
-
-        valid_folders = get_folders_between_timestamp(all_hydrophone_folders, start_unix_time, end_unix_time)
-        print(f"Found {len(valid_folders)} folders in date range")
-
-        if not valid_folders:
-            print(f"Warning: No folders found for timestamp {start_time}")
+        if _has_audio_start_marker(expected_path, start_time):
+            print(f"Skipping (already exists): {expected_path}")
             return
-
-        # Use the first valid folder.
-        current_folder = int(valid_folders[0])
-
-    except Exception as e:
-        print(f"\nERROR: Failed to query S3 bucket.")
-        print(f"Details: {e}")
-        print(f"Hydrophone: {node_name}")
-        print(f"Start time (unix): {start_unix_time}")
-        print(f"End time (unix): {end_unix_time}")
+        _preserve_unverified_wav(expected_path)
+    if _copy_wav_from_cache_if_exists(expected_path, output_root, cache_root, audio_start=start_time):
+        _write_audio_start_marker(expected_path, start_time)
         return
 
-    # Read the m3u8 file for the current folder.
-    stream_url = f"{hydrophone_stream_url}/hls/{current_folder}/live.m3u8"
-
-    try:
-        stream_obj = load_m3u8_with_retry(stream_url)
-    except Exception as e:
-        print(f"ERROR: Failed to load m3u8 file from {stream_url}")
-        print(f"Details: {e}")
-        return
-
-    num_total_segments = len(stream_obj.segments)
-    if num_total_segments == 0:
-        print(f"ERROR: No segments found in m3u8 file")
-        return
-
-    # Calculate target duration (average segment duration).
-    target_duration_exact = sum(item.duration for item in stream_obj.segments) / num_total_segments
-    target_duration = round(target_duration_exact, 1)
-
-    # Calculate number of segments needed for N_SECONDS.
-    num_segments_needed = math.ceil(N_SECONDS / target_duration)
-
-    # Calculate start and end indices based on time since folder start.
-    # Don't apply a 2-second offset since it was already applied into the timestamps we have.
-    time_since_folder_start_for_start = get_difference_between_times_in_seconds(start_unix_time, current_folder)
-
-    time_since_folder_start_for_end = get_difference_between_times_in_seconds(end_unix_time, current_folder)
-
-    segment_start_index = max(0, math.floor(time_since_folder_start_for_start / target_duration))
-    segment_end_index = min(num_total_segments, math.ceil(time_since_folder_start_for_end / target_duration))
-
-    if segment_end_index > num_total_segments:
-        print(f"ERROR: Not enough segments available. Need {segment_end_index}, but only {num_total_segments} available.")
-        return
-
-    # Download and process segments.
+    start_time_utc = start_time.astimezone(dt_timezone.utc)
     try:
         with TemporaryDirectory() as tmp_path:
-            os.makedirs(tmp_path, exist_ok=True)
-
-            file_names = []
-            for i in range(segment_start_index, segment_end_index):
-                audio_segment = stream_obj.segments[i]
-                base_path = audio_segment.base_uri
-                file_name = audio_segment.uri
-                audio_url = base_path + file_name
-                download_from_url(audio_url, tmp_path)
-                file_names.append(file_name)
-
-            if not file_names:
-                print("ERROR: No segments were successfully downloaded")
-                return
-
-            # Concatenate all .ts files.
-            if len(file_names) > 1:
-                hls_file = os.path.join(tmp_path, clipname + ".ts")
-                with open(hls_file, "wb") as wfd:
-                    for f in file_names:
-                        with open(os.path.join(tmp_path, f), "rb") as fd:
-                            shutil.copyfileobj(fd, wfd)
-            else:
-                hls_file = os.path.join(tmp_path, file_names[0])
-
-            # Convert to wav using ffmpeg, but only extract N_SECONDS starting
-            # at the requested timestamp offset inside the concatenated file.
-            wav_file_path = os.path.join(label_dir, wav_filename)
-
-            # Compute offset (seconds) into the concatenated .ts where the desired start occurs.
-            # time_since_folder_start and target_duration are computed earlier in the function.
-            ss_offset = time_since_folder_start_for_start - (segment_start_index * target_duration)
-            if ss_offset < 0:
-                ss_offset = 0.0
-
-            # Use input seeking (ss on input) and limit duration with t on output.
-            stream = ffmpeg.input(hls_file, ss=ss_offset)
-            stream = ffmpeg.output(
-                stream,
-                wav_file_path,
-                t=N_SECONDS,
-                acodec="pcm_s16le",  # optional: force WAV PCM format
-                ar=44100,            # optional: sample rate
-                ac=1                 # optional: mono
+            wav_path = download_audio_from_start_utc(
+                node_name=node_name,
+                start_time_utc=start_time_utc,
+                tmp_dir=tmp_path,
+                duration_seconds=N_SECONDS,
             )
-            ffmpeg.run(stream, overwrite_output=True, quiet=True)
-
-            print(f"Downloaded: {wav_file_path}")
-
+            if wav_path:
+                shutil.copy2(wav_path, expected_path)
+                _write_audio_start_marker(expected_path, start_time)
+                print(f"Downloaded: {expected_path}")
     except Exception as e:
-        print(f"\nWarning: Unable to retrieve audio clip.")
+        print("\nWarning: Unable to retrieve audio clip.")
         print(f"Error details: {type(e).__name__}: {str(e)}")
         print(f"Hydrophone: {node_name}")
 
@@ -961,6 +904,7 @@ def process_csv(csv_path: Path, output_root: Path, cache_root: Path | None = Non
             row.timestamp_pst,
             output_root,
             cache_root=cache_root,
+            uri=row.uri,
         )
 
     delete_stale_wavs(output_root, expected_relative_paths)
@@ -988,17 +932,23 @@ def download_testing_sample(row: CSVRow, output_root: Path, cache_root: Path | N
 
 
 def download_testing_file(expected_path: Path, output_root: Path, cache_root: Path | None = None):
-    if expected_path.exists():
-        print(f"  Skipping (already exists): {expected_path}")
-        return
-    if _copy_wav_from_cache_if_exists(expected_path, output_root, cache_root):
-        return
-
     from add_samples import parse_node_and_timestamp_from_filename
 
     node_name, timestamp_pst = parse_node_and_timestamp_from_filename(expected_path)
+    audio_start = parse_timestamp_pacific(timestamp_pst)
+    start_time_utc = audio_start.astimezone(dt_timezone.utc)
+    requested_audio_start = start_time_utc.astimezone(PACIFIC_TZ)
+    if expected_path.exists():
+        if _has_audio_start_marker(expected_path, requested_audio_start):
+            print(f"  Skipping (already exists): {expected_path}")
+            return
+        _preserve_unverified_wav(expected_path)
+    if _copy_wav_from_cache_if_exists(
+        expected_path, output_root, cache_root, audio_start=requested_audio_start
+    ):
+        _write_audio_start_marker(expected_path, requested_audio_start)
+        return
 
-    start_time_utc = parse_timestamp_pacific(timestamp_pst).astimezone(dt_timezone.utc)
     print(f"  Downloading {TESTING_WINDOW_SECONDS}-second audio from {timestamp_pst}...")
 
     with TemporaryDirectory() as tmp_dir:
@@ -1017,6 +967,7 @@ def download_testing_file(expected_path: Path, output_root: Path, cache_root: Pa
         expected_path.parent.mkdir(parents=True, exist_ok=True)
 
         shutil.move(wav_path, expected_path)
+        _write_audio_start_marker(expected_path, requested_audio_start)
         print(f"  Downloaded: {expected_path}")
 
 
@@ -1195,7 +1146,8 @@ def run_download_wavs(
     # TODO(issue #550): Verify whether dclde_rows have the correct timestamp or need correction first.
     validate_no_overlaps(training_rows, testing_rows, dclde_rows)
 
-    validate_uri_timestamps(training_rows + testing_rows)
+    validate_uri_timestamps(training_rows)
+    validate_uri_timestamps(testing_rows)
 
     validate_node_slug_in_uri(testing_rows + dclde_rows)
 

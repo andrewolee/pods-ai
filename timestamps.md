@@ -15,6 +15,7 @@ day then 10 seconds is a useful approximation.
 
 RPIs running new code will write the local time of each 10-second audio clip into the HLS manifest using
 `#EXT-X-PROGRAM-DATE-TIME`, to not have to compute the time and deal with the 2-3 second correction:
+Audio downloads use these timestamps when available; otherwise they add 2 seconds to the folder time.
 
 | feed          | last audio before update | updated    |
 | ------------- | ------------------------ | ---------- |
@@ -36,11 +37,12 @@ when it exists would avoid the discrepancy for such audio, but if the discrepanc
 time, then the bouts interface will be inconsistent in that it would show the correct time for some audio
 and the incorrect time for other audio.
 
-Currently the URIs in the csv files in this repository go to the Orcasite bouts interface and so
+The URIs in the csv files in this repository go to the Orcasite bouts interface and so
 are intentionally off by 2 seconds.  That is, the URIs do not use the detection time, they show "Orcasite" time.
-And the `StartTimestamp` column of `training_3s_samples.csv` is similarly the Orcasite start time, not the correct time.
-In this repository, `download_audio_segment()` in `download_wavs.py` thus uses the Orcasite time to find the
-audio to download.  If the csv file is changed to use real time, this will need to change.
+The `StartTimestamp` column in `training_3s_samples.csv` and `testing_60s_samples.csv` uses the corrected
+start time. It is 2 seconds later than the timestamp in its Orcasite URI. The `dclde_60s_samples.csv`
+manifest retains its source timestamps and URI semantics. The download APIs use corrected recording
+times directly; Orcasite URI generation still subtracts the two-second offset.
 
 ## OrcaHello database
 
