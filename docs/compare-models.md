@@ -31,7 +31,7 @@ python src/compare_models.py [options]
 | `--max-samples N` | Evaluate at most `N` WAV files. `N` must be positive. |
 | `--category NAME` | Evaluate only the named category. |
 | `--orcahello-variant` | Optional configuration to compare orcahello model with different aggregation strategies. |
-| `--podsai-variant` | Optional configuration to compare podsai model with different aggregation strategies. |
+| `--podsai-variant` | Optional PODS-AI aggregation/split-threshold configuration. Repeat to compare variants. |
 
 Built-in model names map to these inference backends:
 
@@ -85,6 +85,63 @@ python src/compare_models.py --models podsai,custom --custom-model-path podsai.o
 Custom models are PODS-AI-compatible multi-class models. They use the same
 category-membership evaluation as `oldpodsai` and `podsai`,
 including the confusion matrix, F1, and FP/FN calculations.
+
+### PODS-AI variants
+
+Use `default`, `NAME=mean_thresholded`, or `NAME=mean_top_k:TOP_K` for the
+existing aggregation variants. Append comma-separated options to compare split
+thresholds and segment counting:
+
+```text
+NAME=STRATEGY[:TOP_K],segment_threshold=FLOAT,aggregation_threshold=FLOAT,min_num_positive_calls_threshold=COUNT,require_n_positive_segments=N,use_strict_require_n=true|false
+```
+
+For example, compare the existing aggregation paths with consecutive and
+non-consecutive two-segment gates:
+
+```bash
+python src/compare_models.py --models podsai \
+    --podsai-variant default \
+    --podsai-variant "events3=default,min_num_positive_calls_threshold=3" \
+    --podsai-variant thresholded=mean_thresholded \
+    --podsai-variant top3=mean_top_k:3 \
+    --podsai-variant "consecutive=default,segment_threshold=0.6,aggregation_threshold=0.5,require_n_positive_segments=2,use_strict_require_n=true" \
+    --podsai-variant "anywhere=default,segment_threshold=0.6,aggregation_threshold=0.5,require_n_positive_segments=2,use_strict_require_n=false"
+```
+
+`segment_threshold` and `aggregation_threshold` must be in `[0, 1]`; N must
+be a non-negative integer. N=0 disables the additional segment-count gate;
+negative values are rejected. Strict mode requires N consecutive qualifying
+local segments for each positive class; non-strict mode counts them anywhere
+in the clip. These options do not switch aggregation strategies: `default`
+keeps its scaled event requirement and confidence statistics. For example,
+`test=default,segment_threshold=0.5,aggregation_threshold=0.5` is equivalent
+to `default` at `threshold=0.5`, as is `disabled=default,require_n_positive_segments=0`.
+Variant options use only `segment_threshold` and `aggregation_threshold`;
+the duplicate `pred_*` variant names are not accepted. Omitted or `None` model
+thresholds fall back to the resolved per-call `threshold` (normally 0.5).
+PODS-AI variants are not currently supported for ONNX model paths.
+
+The colon in `mean_top_k:3` selects K; commas separate named options. Quote the
+entire variant in PowerShell, CMD, or Bash. `--models podsai,orcahello` remains
+a separate model list; repeat a model's variant option for multiple configurations.
+
+`use_strict_require_n=false` inside a variant is equivalent to the standalone
+`run_inference.py --no-use-strict-require-n` flag; `true` corresponds to
+`--use-strict-require-n`. Both set the same Python boolean. YAML configs use
+`use_strict_require_n: false` or `true`.
+
+For `default`, `min_num_positive_calls_threshold` (a positive integer, default 2)
+caps the scaled minimum event requirement: `min(max(1, ceil(segment_count/10)), configured_cap)`. A
+positive run of length L contributes `ceil(L/2)` events, so two adjacent
+positives count once but three consecutive positives count twice. The optional
+require-N gate counts segments per class, not events, and never replaces that
+requirement. The cap limits the required minimum, not the number of events
+counted; increasing it beyond `ceil(segment_count/10)` has no further effect.
+The example above compares a three-event requirement on 60-second clips without
+adding a segment gate. The cap is also configurable in the Python API and
+orchestrator config. Probability strategies do not use this event requirement.
+See the [event/segment examples](LiveInferenceOrchestrator.md#example-configuration).
 
 ### Inference contract
 

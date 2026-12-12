@@ -56,7 +56,6 @@ _original_torchaudio_save = torchaudio.save
 def _patched_torchaudio_save(filepath, src, sample_rate, *args, **kwargs):
     """Wrapper for torchaudio.save that uses soundfile directly instead of torchcodec"""
     import soundfile as sf
-    import numpy as np
 
     # Convert torch tensor to numpy array.
     # src is expected to be (channels, samples), soundfile expects (samples, channels).
@@ -273,6 +272,25 @@ def get_model_inference(model_path: Optional[str] = None, model_type: str = "pod
         # Lazy import to avoid circular dependency.
         # If the provided model_path is an ONNX file, use the ONNX Runtime wrapper.
         if isinstance(model_path, str) and model_path.lower().endswith('.onnx'):
+            aggregation_options = (
+                    "aggregation_strategy",
+                    "mean_top_k",
+                    "segment_threshold",
+                    "aggregation_threshold",
+                    "require_n_positive_segments",
+                    "use_strict_require_n",
+            )
+            unsupported_options = {
+                key for key in aggregation_options
+                if kwargs.get(key) is not None
+            }
+            if unsupported_options:
+                names = ", ".join(sorted(unsupported_options))
+                raise ValueError(
+                    f"ONNX inference does not currently support these options: {names}."
+                )
+            for key in aggregation_options:
+                kwargs.pop(key, None)
             from podsai_onnx_inference import get_podsai_onnx_inference
             feature_extractor = kwargs.pop('feature_extractor', None)
             return get_podsai_onnx_inference(

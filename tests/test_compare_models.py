@@ -17,7 +17,7 @@ Tests cover:
 import sys
 from pathlib import Path
 from unittest.mock import patch
-from model_revisions import LATEST_PODSAI_MODEL_REVISION, PREVIOUS_PODSAI_MODEL_REVISION, PODSAI_WAV2VEC2_MODEL_REVISION
+from model_revisions import LATEST_PODSAI_MODEL_REVISION, PREVIOUS_PODSAI_MODEL_REVISION
 
 import pytest
 
@@ -1419,11 +1419,31 @@ class TestMainCLI:
                 },
             ),
             (
+                "test=default,segment_threshold=0.5,aggregation_threshold=0.5",
+                "test",
+                {
+                    "aggregation_strategy": "default",
+                    "segment_threshold": 0.5,
+                    "aggregation_threshold": 0.5,
+                },
+            ),
+            (
                 "top3=mean_top_k:3",
                 "top3",
                 {
                     "aggregation_strategy": "mean_top_k",
                     "mean_top_k": 3,
+                },
+            ),
+            (
+                "strict2=default,segment_threshold=0.6,aggregation_threshold=0.5,require_n_positive_segments=2,use_strict_require_n=false",
+                "strict2",
+                {
+                    "aggregation_strategy": "default",
+                    "segment_threshold": 0.6,
+                    "aggregation_threshold": 0.5,
+                    "require_n_positive_segments": 2,
+                    "use_strict_require_n": False,
                 },
             ),
         ],
@@ -1502,12 +1522,13 @@ class TestMainCLI:
             "--podsai-variant", "default",
             "--podsai-variant", "thresholded=mean_thresholded",
             "--podsai-variant", "top3=mean_top_k:3",
+            "--podsai-variant", "strict2=default,segment_threshold=0.6,aggregation_threshold=0.5,min_num_positive_calls_threshold=3,require_n_positive_segments=2,use_strict_require_n=false",
             "--max-samples", "1",
         ]
 
         models = [
             type("Model", (), {"predict": lambda self, _: {}})()
-            for _ in range(3)
+            for _ in range(4)
         ]
 
         with patch.object(sys, "argv", test_args), \
@@ -1518,7 +1539,7 @@ class TestMainCLI:
             patch(
                 "compare_models.evaluate_model",
                 side_effect=[
-                    ModelResult("podsai") for _ in range(3)
+                    ModelResult("podsai") for _ in range(4)
                 ],
             ) as evaluate:
 
@@ -1541,14 +1562,23 @@ class TestMainCLI:
                 aggregation_strategy="mean_top_k",
                 mean_top_k=3,
             ),
+            call(
+                **expected_common_args,
+                aggregation_strategy="default",
+                segment_threshold=0.6,
+                aggregation_threshold=0.5,
+                min_num_positive_calls_threshold=3,
+                require_n_positive_segments=2,
+                use_strict_require_n=False,
+            ),
         ]
 
-        assert evaluate.call_count == 3
+        assert evaluate.call_count == 4
 
         assert [
             c.kwargs["model_variant"]
             for c in evaluate.call_args_list
-        ] == ["default", "thresholded", "top3"]
+        ] == ["default", "thresholded", "top3", "strict2"]
 
         for evaluation, model in zip(
             evaluate.call_args_list, models
@@ -1561,6 +1591,13 @@ class TestMainCLI:
             (
                 "default",
                 ("default", None),
+            ),
+            (
+                "events3=default,min_num_positive_calls_threshold=3",
+                (
+                    "events3",
+                    {"aggregation_strategy": "default", "min_num_positive_calls_threshold": 3},
+                ),
             ),
             (
                 "thresholded=mean_thresholded",
@@ -1576,6 +1613,19 @@ class TestMainCLI:
                     {
                         "aggregation_strategy": "mean_top_k",
                         "mean_top_k": 3,
+                    },
+                ),
+            ),
+            (
+                "strict2=mean_thresholded,segment_threshold=0.6,aggregation_threshold=0.5,require_n_positive_segments=2,use_strict_require_n=true",
+                (
+                    "strict2",
+                    {
+                        "aggregation_strategy": "mean_thresholded",
+                        "segment_threshold": 0.6,
+                        "aggregation_threshold": 0.5,
+                        "require_n_positive_segments": 2,
+                        "use_strict_require_n": True,
                     },
                 ),
             ),
@@ -1601,6 +1651,25 @@ class TestMainCLI:
             "top_negative=mean_top_k:-1",
             "top_float=mean_top_k:2.5",
             "top_invalid=mean_top_k:abc",
+            "strict=default,use_strict_require_n=maybe",
+            "count=default,require_n_positive_segments=-1",
+            "events=default,min_num_positive_calls_threshold=0",
+            "events=default,min_num_positive_calls_threshold=-1",
+            "events=default,min_num_positive_calls_threshold=2.5",
+            "events=default,min_num_positive_calls_threshold=true",
+            "events=default,min_num_positive_calls_threshold=",
+            "events=default,min_num_positive_calls_threshold=2,min_num_positive_calls_threshold=3",
+            "threshold=default,aggregation_threshold=1.1",
+            "old=default,pred_local_threshold=0.6",
+            "old=default,pred_global_threshold=0.5",
+            "duplicate=default,segment_threshold=0.5,segment_threshold=0.6",
+            "empty=default,segment_threshold=",
+            "empty=default,require_n_positive_segments=",
+            "empty=default,use_strict_require_n=",
+            "trailing=default,",
+            "missing=default,segment_threshold",
+            "unknown=default,unknown=1",
+            "old_syntax=default:segment_threshold=0.5",
         ],
     )
     def test_podsai_variant_invalid(self, variant):

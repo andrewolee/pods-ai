@@ -22,6 +22,9 @@ usage: python run_inference.py [wav_file]
        [--end-timestamp-str YYYY_MM_DD_HH_MM_SS_PST | --start-timestamp-utc YYYY-MM-DDTHH:MM:SSZ]
        [--set {training,testing}]
        [--model {podsai,orcahello}] [--type {ast,wav2vec2}] [--model-path PATH]
+       [--segment-threshold FLOAT] [--aggregation-threshold FLOAT]
+       [--require-n-positive-segments N]
+       [--use-strict-require-n | --no-use-strict-require-n]
 ```
 
 | Argument | Description |
@@ -34,6 +37,10 @@ usage: python run_inference.py [wav_file]
 | `--model` | Model type: `podsai` (default) or `orcahello` |
 | `--type` | PODS-AI model variant used with `--model podsai`: `ast` (default) or `wav2vec2` (older model variant). These map to the currently pinned revisions in `src/run_inference.py` |
 | `--model-path` | Path to model directory, HuggingFace Hub model ID, or PODS-AI ONNX file. Defaults to `orcasound/orcahello-srkw-detector-v1` for `orcahello`; defaults to `davethaler/whale-call-detector` for `podsai` |
+| `--segment-threshold` | Optional PODS-AI local segment qualification threshold. Defaults to the model's `threshold` value |
+| `--aggregation-threshold` | Optional PODS-AI threshold for positive clip qualification. Defaults to the model's `threshold` value |
+| `--require-n-positive-segments` | Additional per-class segment count gate; 0 disables it |
+| `--use-strict-require-n` / `--no-use-strict-require-n` | Require N consecutive qualifying segments or count N anywhere in the clip. Strict mode is the default when the count is enabled |
 
 When using `--node-name`, provide exactly one timestamp argument:
 `--end-timestamp-str` or `--start-timestamp-utc`.
@@ -80,6 +87,34 @@ Average whale likelihood by predicted class:
 For multi-class PODS-AI inference, `global_prediction_labels` also reports every
 class that independently meets the evidence threshold. The legacy
 `global_prediction_label` remains the primary label for compatibility.
+
+Split thresholds and require-N are independent of the aggregation strategy.
+`default` retains its event-count requirement, class ordering, and confidence
+statistics, including when these options are supplied. It uses
+`segment_threshold` for local qualification and `aggregation_threshold` for
+positive clip qualification; each omitted cutoff falls back to the resolved
+per-call `threshold`. These are the only stage-specific threshold parameters on
+the model and Python API, with CLI flags `--segment-threshold` and
+`--aggregation-threshold`.
+
+`require_n_positive_segments` adds a per-positive-class count gate when N > 0;
+`None` or `0` disables it and negative values are rejected. It never replaces
+`default`'s scaled minimum event requirement, whose cap is
+`min_num_positive_calls_threshold`. See the [event/segment examples](LiveInferenceOrchestrator.md#example-configuration).
+`--no-use-strict-require-n` counts qualifying segments anywhere in the clip;
+strict mode requires a consecutive run. Split mode requires local evidence even
+with N omitted or zero. Without a stricter cutoff or count gate, `default`,
+`default` with split thresholds of 0.5, and `default` with N=0 produce identical
+predictions and confidence scores when `threshold=0.5`. These options are not
+currently supported with ONNX models.
+
+The standalone boolean flags follow argparse's positive/negative flag convention.
+For comparison variants, the same setting is an embedded key/value option:
+`--no-use-strict-require-n` is equivalent to
+`--podsai-variant "anywhere=default,require_n_positive_segments=2,use_strict_require_n=false"`
+when both commands use N=2. The positive flag corresponds to `true`; omitting
+the setting keeps strict mode enabled when N > 0. YAML uses boolean `false` or
+`true`, rather than the strings `"false"` or `"true"`.
 
 ## Compatibility / Migration
 

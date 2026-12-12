@@ -93,9 +93,54 @@ Example PODS-AI inference configuration:
 
 ```yaml
 model_hf_repo_id: "davethaler/whale-call-detector"
-threshold: 0.5
+segment_threshold: 0.5
+aggregation_threshold: 0.5
 min_num_positive_calls_threshold: 2
+require_n_positive_segments: 2
+use_strict_require_n: false
+aggregation_strategy: default
 ```
+
+`segment_threshold` controls local qualification and selects scores for
+`mean_thresholded`. `aggregation_threshold` qualifies positive classes using the
+selected strategy's clip score. These thresholds and the require-N gate do not
+change `aggregation_strategy`.
+
+`segment_threshold` and `aggregation_threshold` are the single canonical pair
+for every PODS-AI strategy. Omitted or `None` values fall back to the resolved
+per-call `threshold` (normally 0.5). `default` retains event counting, class
+ordering, and confidence statistics; `min_num_positive_calls_threshold` still
+controls its scaled event requirement when thresholds or require-N are set.
+
+Top-level settings win settings nested under `global_prediction`, including
+explicit `None` values. Use only the canonical threshold names shown above.
+The model stores only `segment_threshold` and `aggregation_threshold`.
+
+`min_num_positive_calls_threshold` (default 2) caps the minimum event count
+required by `default`: `min(max(1, ceil(segment_count/10)), configured_cap)`.
+It does not cap the number of events counted. Two adjacent positive segments
+count as one event; a run of L positives counts as `ceil(L/2)` events. Other
+aggregation strategies do not use this event requirement.
+
+For a 60-second clip (29 segments), `R,R` followed by background satisfies a
+two-segment gate but supplies only one event, so `default` with event cap 2
+rejects it. `R,background,R` supplies two events and passes an anywhere N=2
+gate, but fails a consecutive N=2 gate. The controls cannot replace each other;
+leave require-N unset to retain the existing event rule alone. Event boundaries
+are shared across positive classes; each class supplies at most one vote per
+event, with the existing mixed-class fallback retained.
+
+`require_n_positive_segments` is an additional independent per-positive-class
+gate. `None` or `0` disables it; negative values are rejected. For N > 0,
+`use_strict_require_n: true` requires consecutive qualifying segments; `false`
+counts qualifying segments anywhere in the clip. Configuring either
+threshold still requires local evidence for each positive class. `default`
+continues to require its existing events even if N is disabled.
+
+`numLocalPositives` sums qualifying segments across all positive classes. It is
+added to metadata only when inference supplies `num_local_positives`, which
+occurs when an explicit threshold or N > 0 is configured. Otherwise the count is
+logged without adding the metadata field.
 
 ## GitHub CI configuration
 

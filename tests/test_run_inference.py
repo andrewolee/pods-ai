@@ -12,7 +12,6 @@ Tests cover:
 - Integration tests with real models (if available)
 """
 
-import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,9 +22,10 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from model_revisions import LATEST_PODSAI_MODEL_REVISION
+
 # Pinned PODS-AI model revision for integration-test stability.
 PODSAI_TEST_MODEL_ID = "davethaler/whale-call-detector"
-from model_revisions import LATEST_PODSAI_MODEL_REVISION, PODSAI_WAV2VEC2_MODEL_REVISION
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +58,8 @@ def _make_podsai_model_mock(num_local: int = 10) -> MagicMock:
     }
     mock_model.label2id = {v: k for k, v in mock_model.id2label.items()}
     mock_model.threshold = 0.5
+    mock_model.aggregation_strategy = "default"
+    mock_model.segment_threshold = 0.5
 
     # Simulate most windows predicting "resident" (1) with confidence above threshold,
     # and a few predicting "water" (0) with confidence below threshold.
@@ -1411,3 +1413,164 @@ class TestIntegrationWithRealModels:
         _verify_binary_result_structure(result)
         _verify_binary_prediction(result, label)
         _print_binary_result(result, f"orcahello-{label}")
+
+
+def test_run_inference_forwards_split_threshold_options():
+    from run_inference import run_inference
+
+    wav_path = _make_wav()
+    model = _make_podsai_model_mock()
+    options = {
+        "segment_threshold": 0.6,
+        "aggregation_threshold": 0.5,
+        "require_n_positive_segments": 2,
+        "use_strict_require_n": False,
+    }
+    try:
+        with patch("run_inference.get_model_inference", return_value=model) as load_model:
+            run_inference(wav_path, model_path="example/model", **options)
+        load_model.assert_called_once_with(
+            model_type="podsai",
+            model_path="example/model",
+            model_revision=None,
+            **options,
+        )
+    finally:
+        Path(wav_path).unlink(missing_ok=True)
+
+
+def test_run_inference_rejects_split_thresholds_for_onnx():
+    from run_inference import run_inference
+
+    with patch("run_inference.get_model_inference") as load_model:
+        with pytest.raises(ValueError, match="not currently supported with ONNX"):
+            run_inference(
+                "clip.wav",
+                model_path="model.onnx",
+                segment_threshold=0.6,
+            )
+    load_model.assert_not_called()
+
+
+def test_cli_forwards_split_threshold_options(tmp_path):
+    from run_inference import main
+
+    wav_path = _make_wav()
+    model = _make_podsai_model_mock()
+    try:
+        with patch(
+            "sys.argv",
+            [
+                "run_inference.py",
+                wav_path,
+                "--model-path", "example/model",
+                "--segment-threshold", "0.6",
+                "--aggregation-threshold", "0.5",
+                "--require-n-positive-segments", "2",
+                "--no-use-strict-require-n",
+            ],
+        ), patch("run_inference.get_model_inference", return_value=model) as load_model:
+            assert main() == 0
+
+        assert load_model.call_args.kwargs["segment_threshold"] == 0.6
+        assert load_model.call_args.kwargs["aggregation_threshold"] == 0.5
+        assert load_model.call_args.kwargs["require_n_positive_segments"] == 2
+        assert load_model.call_args.kwargs["use_strict_require_n"] is False
+    finally:
+        Path(wav_path).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("strategy,segment_threshold,expected_count", [
+    ("default", 0.9, 0),
+    ("mean_thresholded", 0.9, 0),
+    ("mean_top_k", 0.9, 0),
+    ("mean_thresholded", None, 2),
+    ("default", None, 2),
+    ("mean_top_k", 0.0, 2),
+])
+def test_reported_positive_segments_use_effective_local_threshold(
+    tmp_path, strategy, segment_threshold, expected_count,
+):
+    """Reported segment details follow the same threshold precedence as predict()."""
+    from run_inference import run_inference
+
+    wav_path = tmp_path / "clip.wav"
+    sf.write(wav_path, np.zeros(16000, dtype=np.float32), 16000)
+    model = _make_podsai_model_mock()
+    model.aggregation_strategy = strategy
+    model.segment_threshold = segment_threshold
+    model.predict.return_value.update(
+        local_predictions=[1, 1], local_confidences=[0.6, 0.6]
+    )
+
+    result = run_inference(str(wav_path), inference_model=model)
+
+    assert result["positive_segments_count"] == expected_count
+    assert len(result["positive_segments"]) == expected_count
+
+
+@pytest.mark.parametrize("local_flag,global_flag", [
+    ("--segment-threshold", "--aggregation-threshold"),
+])
+def test_cli_local_threshold_excludes_segments_below_threshold(tmp_path, local_flag, global_flag):
+    """The CLI reports no positives below an explicitly configured local cutoff."""
+    from run_inference import main
+
+    wav_path = tmp_path / "clip.wav"
+    sf.write(wav_path, np.zeros(16000, dtype=np.float32), 16000)
+    model = _make_podsai_model_mock()
+    model.segment_threshold = 0.9
+    model.predict.return_value.update(
+        local_predictions=[1, 1], local_confidences=[0.6, 0.6]
+    )
+
+    with patch("sys.argv", [
+        "run_inference.py", str(wav_path), local_flag, "0.9", global_flag, "0.8",
+    ]), patch("run_inference.get_model_inference", return_value=model) as loader, patch(
+        "run_inference.print_results"
+    ) as print_results:
+        assert main() == 0
+
+    assert model.threshold == 0.5
+    assert loader.call_args.kwargs["segment_threshold"] == 0.9
+    assert loader.call_args.kwargs["aggregation_threshold"] == 0.8
+    assert "pred_local_threshold" not in loader.call_args.kwargs
+    assert "pred_global_threshold" not in loader.call_args.kwargs
+    result = print_results.call_args.args[0]
+    assert result["positive_segments_count"] == 0
+    assert result["positive_segments"] == []
+
+
+@pytest.mark.parametrize("flag,expected", [
+    (None, None), ("--use-strict-require-n", True), ("--no-use-strict-require-n", False),
+])
+def test_cli_boolean_matches_variant_configuration(tmp_path, flag, expected):
+    """Standalone flags and embedded key/value booleans preserve the same value."""
+    from compare_models import parse_podsai_variant
+    from run_inference import main
+
+    wav_path = tmp_path / "clip.wav"
+    sf.write(wav_path, np.zeros(16000, dtype=np.float32), 16000)
+    argv = ["run_inference.py", str(wav_path), "--require-n-positive-segments", "2"]
+    if flag:
+        argv.append(flag)
+    with patch("sys.argv", argv), patch("run_inference.run_inference", return_value={}) as run, patch(
+        "run_inference.print_results"
+    ):
+        assert main() == 0
+    assert run.call_args.kwargs["use_strict_require_n"] is expected
+    spec = "strict=default,require_n_positive_segments=2"
+    if expected is not None:
+        spec += ",use_strict_require_n=" + str(expected).lower()
+    _, config = parse_podsai_variant(spec)
+    assert config.get("use_strict_require_n") is expected
+
+
+@pytest.mark.parametrize("flag", ["--pred-local-threshold", "--pred-global-threshold"])
+def test_unpublished_threshold_aliases_are_rejected(flag):
+    """Use the existing canonical CLI pair instead of new duplicate spellings."""
+    from run_inference import main
+
+    with patch("sys.argv", ["run_inference.py", "clip.wav", flag, "0.5"]), pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2

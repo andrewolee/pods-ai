@@ -2,7 +2,6 @@
 # Copyright (c) PODS-AI contributors
 # SPDX-License-Identifier: MIT
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +16,21 @@ def test_factory_rejects_removed_model_type():
 
     with pytest.raises(ValueError, match="Unknown model type"):
         get_model_inference(model_type="fastai")
+
+
+def test_onnx_factory_treats_unset_aggregation_options_as_omitted():
+    """Explicit None defaults must not leak unsupported kwargs into ONNX."""
+    from model_inference import get_model_inference
+
+    with patch("podsai_onnx_inference.get_podsai_onnx_inference") as factory:
+        result = get_model_inference(
+            model_path="model.onnx", model_type="podsai", threshold=0.7,
+            aggregation_strategy=None, mean_top_k=None, segment_threshold=None,
+            aggregation_threshold=None, require_n_positive_segments=None,
+            use_strict_require_n=None,
+        )
+    factory.assert_called_once_with("model.onnx", feature_extractor=None, threshold=0.7)
+    assert result is factory.return_value
 
 
 def test_orcahello_factory_forwards_model_revision():
@@ -59,6 +73,22 @@ def test_onnx_factory_forwards_extractor_and_revision():
         feature_extractor="example/model",
         model_revision="0123456789abcdef",
     )
+
+
+@pytest.mark.parametrize("option,value", [
+    ("aggregation_strategy", "mean_thresholded"),
+    ("mean_top_k", 2),
+    ("segment_threshold", 0.5),
+    ("aggregation_threshold", 0.5),
+    ("require_n_positive_segments", 2),
+    ("use_strict_require_n", False),
+])
+def test_onnx_factory_rejects_unsupported_aggregation_options(option, value):
+    """Unsupported options must fail before an ONNX model can be loaded."""
+    from model_inference import get_model_inference
+
+    with pytest.raises(ValueError, match=option):
+        get_model_inference("model.onnx", **{option: value})
 
 
 def test_orcahello_loader_passes_revision_only_for_hub_models(tmp_path):

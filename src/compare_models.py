@@ -34,7 +34,6 @@ from model_inference import get_model_inference
 from model_revisions import (
     LATEST_PODSAI_MODEL_REVISION,
     PREVIOUS_PODSAI_MODEL_REVISION,
-    PODSAI_WAV2VEC2_MODEL_REVISION,
 )
 from run_inference import run_inference
 from testing_dataset import (
@@ -357,23 +356,76 @@ def parse_orcahello_variant(spec: str) -> tuple[str, dict]:
     return name, {"global_prediction": global_config}
 
 def parse_podsai_variant(spec: str) -> tuple[str, Optional[dict]]:
-    """Parse a PODS-AI aggregation configuration variant.
+    """Parse a PODS-AI aggregation and split-threshold variant."""
+    if spec.strip() == "default":
+        return "default", None
 
-    Supported formats:
-        default
-        NAME=mean_thresholded
-        NAME=mean_top_k:TOP_K
+    if "=" not in spec:
+        raise ValueError(
+            f"invalid variant {spec!r}; expected NAME=STRATEGY[:TOP_K][,OPTION=VALUE]..."
+        )
 
-    Returns:
-        Variant name and keyword arguments for PodsAIInference.
-        None is returned for the default configuration.
-    """
-    name, config = parse_orcahello_variant(spec)
+    name, settings = spec.split("=", 1)
+    name = name.strip()
+    aggregation, separator, options = settings.strip().partition(",")
+    parts = aggregation.split(":")
+    strategy = parts[0].strip()
+    if not name or name == "default":
+        raise ValueError("Variant name must not be empty or 'default'")
+    if strategy not in {"default", "mean_thresholded", "mean_top_k"}:
+        raise ValueError(
+            f"invalid aggregation strategy {strategy!r}; expected default, "
+            "mean_thresholded or mean_top_k"
+        )
 
-    if config is None:
-        return name, None
+    config: dict[str, Any] = {"aggregation_strategy": strategy}
+    if strategy == "mean_top_k":
+        if len(parts) != 2:
+            raise ValueError("mean_top_k requires a positive top_k value")
+        try:
+            top_k = int(parts[1])
+        except ValueError as exc:
+            raise ValueError(f"invalid top_k value in {spec!r}") from exc
+        if top_k <= 0:
+            raise ValueError("top_k must be a positive integer")
+        config["mean_top_k"] = top_k
+    elif len(parts) != 1:
+        raise ValueError(f"{strategy} does not accept a top_k value")
 
-    return name, config["global_prediction"]
+    option_types = {
+        "segment_threshold": float,
+        "aggregation_threshold": float,
+        "require_n_positive_segments": int,
+        "min_num_positive_calls_threshold": int,
+    }
+    allowed_options = {*option_types, "use_strict_require_n"}
+    for option in options.split(",") if separator else []:
+        if "=" not in option:
+            raise ValueError(f"invalid option {option!r} in {spec!r}")
+        key, value = (part.strip() for part in option.split("=", 1))
+        if key not in allowed_options:
+            raise ValueError(f"unknown PODS-AI variant option {key!r}")
+        if key == "use_strict_require_n":
+            normalized = value.lower()
+            if normalized not in {"true", "false"}:
+                raise ValueError("use_strict_require_n must be true or false")
+            parsed_value = normalized == "true"
+        else:
+            try:
+                parsed_value = option_types[key](value)
+            except ValueError as exc:
+                raise ValueError(f"invalid value for {key!r}: {value!r}") from exc
+            if key == "min_num_positive_calls_threshold" and parsed_value <= 0:
+                raise ValueError("min_num_positive_calls_threshold must be positive")
+            if key in {"segment_threshold", "aggregation_threshold"} and not 0.0 <= parsed_value <= 1.0:
+                raise ValueError(f"{key} must be between 0 and 1")
+            if key == "require_n_positive_segments" and parsed_value < 0:
+                raise ValueError("require_n_positive_segments must be non-negative")
+        if key in config:
+            raise ValueError(f"duplicate PODS-AI variant option {key!r}")
+        config[key] = parsed_value
+
+    return name, config
 
 def resolve_custom_model_path(model_path: str) -> tuple[str, bool]:
     """Validate and normalize a custom model path or Hugging Face ID.
@@ -794,14 +846,18 @@ def main() -> int:
         "--podsai-variant",
         action="append",
         default=None,
-        metavar="NAME=STRATEGY[:TOP_K]",
+        metavar="NAME=STRATEGY[:TOP_K][,OPTION=VALUE]...",
         help=(
             "PODS-AI configuration variant to evaluate. "
             "Can be specified multiple times. "
             "Use '--podsai-variant default' to include "
             "the default config in the comparison. "
-            "Examples: thresholded=mean_thresholded, "
-            "top3=mean_top_k:3."
+            "Append segment_threshold, aggregation_threshold, "
+            "min_num_positive_calls_threshold, require_n_positive_segments, "
+            "and use_strict_require_n options "
+            "after commas. Example: strict=mean_thresholded,"
+            "segment_threshold=0.6,aggregation_threshold=0.5,"
+            "require_n_positive_segments=2,use_strict_require_n=true."
         ),
     )
     parser.add_argument(

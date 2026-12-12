@@ -30,6 +30,61 @@ def test_get_model_id_without_release_version_is_unchanged() -> None:
     assert model_id == "davethaler/whale-call-detector"
 
 
+def test_load_model_forwards_aggregation_and_split_threshold_options() -> None:
+    config = {
+        "model_hf_repo_id": "example/model",
+        "threshold": 0.4,
+        "min_num_positive_calls_threshold": 5,
+        "segment_threshold": 0.6,
+        "aggregation_threshold": 0.5,
+        "require_n_positive_segments": 2,
+        "use_strict_require_n": False,
+        "aggregation_strategy": "mean_thresholded",
+    }
+
+    with patch.object(orchestrator, "get_model_inference") as load_model:
+        orchestrator.load_model(config, Mock())
+
+    kwargs = load_model.call_args.kwargs
+    assert kwargs["model_type"] == "podsai"
+    assert kwargs["model_path"] == "example/model"
+    assert kwargs["threshold"] == 0.4
+    assert kwargs["min_num_positive_calls_threshold"] == 5
+    assert kwargs["segment_threshold"] == 0.6
+    assert kwargs["aggregation_threshold"] == 0.5
+    assert kwargs["require_n_positive_segments"] == 2
+    assert kwargs["use_strict_require_n"] is False
+    assert kwargs["aggregation_strategy"] == "mean_thresholded"
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_load_model_forwards_canonical_threshold_names(nested):
+    """The canonical pair works at either supported configuration level."""
+    options = {"segment_threshold": 0.6, "aggregation_threshold": 0.8}
+    config = {"global_prediction": options} if nested else options
+    with patch.object(orchestrator, "get_model_inference") as loader:
+        orchestrator.load_model(config, Mock())
+    assert loader.call_args.kwargs["segment_threshold"] == 0.6
+    assert loader.call_args.kwargs["aggregation_threshold"] == 0.8
+
+
+@pytest.mark.parametrize("threshold", [None, 0.0, 0.7])
+@pytest.mark.parametrize("strict", [True, False])
+def test_load_model_threshold_precedence(threshold, strict):
+    """Top-level values, including None/zero/False, win nested configuration."""
+    config = {
+        "segment_threshold": threshold,
+        "use_strict_require_n": strict,
+        "global_prediction": {"segment_threshold": 0.4, "aggregation_threshold": 0.3,
+                              "use_strict_require_n": not strict},
+    }
+    with patch.object(orchestrator, "get_model_inference") as loader:
+        orchestrator.load_model(config, Mock())
+    assert loader.call_args.kwargs["segment_threshold"] == threshold
+    assert loader.call_args.kwargs["aggregation_threshold"] == 0.3
+    assert loader.call_args.kwargs["use_strict_require_n"] is strict
+
+
 def test_process_range_downloads_and_processes_clips(tmp_path) -> None:
     """The HLS stream supplies downloaded clips and advances through the range."""
     stream = Mock()
@@ -201,6 +256,7 @@ def test_build_cosmosdb_metadata_includes_multiclass_fields() -> None:
         "local_confidences": [0.90, 0.20],
         "global_confidence": 0.9,
         "global_prediction_label": "transient",
+        "num_local_positives": 1,
         "hop_duration": 2.0,
         "segment_duration": 3.0,
     }
@@ -219,6 +275,7 @@ def test_build_cosmosdb_metadata_includes_multiclass_fields() -> None:
     assert metadata["modelId"] == "podsai-model"
     assert metadata["globalPredictionLabel"] == "transient"
     assert metadata["whaleFoundConfidence"] == 90.0
+    assert metadata["numLocalPositives"] == 1
     assert metadata["location"]["id"] == "unknown_feed"
     assert len(metadata["predictions"]) == 1
     assert metadata["predictions"][0]["label"] == "transient"
@@ -332,6 +389,118 @@ def test_build_cosmosdb_metadata_without_fallback_name_uses_id() -> None:
     assert location["latitude"] is None
 
 
+@pytest.mark.parametrize("probabilities,expected_count", [
+    ([[0.4, 0.3, 0.3, 0.0]], 0),
+    ([[0.6, 0.2, 0.2, 0.0]], 1),
+    ([[0.49, 0.3, 0.21, 0.0]], 0),
+    ([[0.1, 0.8, 0.1, 0.0], [0.1, 0.1, 0.8, 0.0]], 0),
+    ([[0.5, 0.3, 0.2, 0.0]], 1),
+    ([[0.45, 0.1, 0.05, 0.4]], 1),
+    ([[0.6, 0.1, 0.1, 0.2], [0.2, 0.1, 0.1, 0.6]], 2),
+])
+@pytest.mark.parametrize("segment_threshold", [None, 0.5])
+def test_process_clip_fallback_counts_qualified_segments(
+    probabilities, expected_count, segment_threshold,
+) -> None:
+    model = Mock(spec=["predict", "id2label", "threshold", "segment_threshold"])
+    model.id2label = {0: "resident", 1: "water", 2: "other", 3: "transient"}
+    model.threshold = 0.5
+    model.segment_threshold = segment_threshold
+    # PODS-AI confidence is whale-call likelihood, summing positive classes.
+    result = {
+        "global_prediction_label": "water",
+        "global_confidence": 0.3,
+        "global_detection": False,
+        "local_predictions": [max(range(4), key=p.__getitem__) for p in probabilities],
+        "local_confidences": [1.0 - (p[1] + p[2]) for p in probabilities],
+    }
+    model.predict.return_value = result
+    config = {
+        "hls_hydrophone_id": "rpi_orcasound_lab",
+        "delete_local_wavs": False,
+        "upload_to_azure": False,
+    }
+    logger = Mock()
+    with patch.dict("sys.modules", {"spectrogram_visualizer": Mock()}):
+        orchestrator._process_clip(
+            "clip.wav", "2026_01_01_00_00_00", model, config, None, None, logger, "model"
+        )
+
+    assert any(
+        f"numLocalPositives={expected_count}" in call.args[0]
+        for call in logger.info.call_args_list
+    )
+    assert "num_local_positives" not in result
+
+
+@pytest.mark.parametrize("base_threshold,segment_threshold,expected_count", [
+    (0.8, None, 0),
+    (0.8, 0.5, 1),
+    (0.5, 0.9, 0),
+    (0.5, 0.0, 1),
+])
+def test_process_clip_fallback_uses_effective_local_threshold(
+    base_threshold, segment_threshold, expected_count,
+) -> None:
+    model = Mock(spec=["predict", "id2label", "threshold", "segment_threshold"])
+    model.id2label = {0: "resident"}
+    model.threshold = base_threshold
+    model.segment_threshold = segment_threshold
+    model.predict.return_value = {
+        "global_prediction_label": "water",
+        "global_detection": False,
+        "local_predictions": [0],
+        "local_confidences": [0.6],
+    }
+    config = {
+        "hls_hydrophone_id": "rpi_orcasound_lab",
+        "delete_local_wavs": False,
+        "upload_to_azure": False,
+    }
+    logger = Mock()
+    with patch.dict("sys.modules", {"spectrogram_visualizer": Mock()}):
+        orchestrator._process_clip(
+            "clip.wav", "2026_01_01_00_00_00", model, config, None, None, logger, "model"
+        )
+    assert any(
+        f"numLocalPositives={expected_count}" in call.args[0]
+        for call in logger.info.call_args_list
+    )
+
+
+@pytest.mark.parametrize("producer_count", [0, 7])
+def test_process_clip_never_recomputes_producer_count(producer_count) -> None:
+    model = Mock(spec=["predict", "id2label"])
+    model.id2label = {0: "resident"}
+    result = {
+        "global_prediction_label": "water",
+        "global_detection": False,
+        "num_local_positives": producer_count,
+        "local_predictions": [0],
+        "local_confidences": [0.6],
+    }
+    model.predict.return_value = result
+    config = {
+        "hls_hydrophone_id": "rpi_orcasound_lab",
+        "delete_local_wavs": False,
+        "upload_to_azure": False,
+    }
+    logger = Mock()
+    with patch.dict("sys.modules", {"spectrogram_visualizer": Mock()}), patch.object(
+        orchestrator, "count_positive_segments"
+    ) as fallback, patch.object(orchestrator, "get_effective_local_threshold") as resolve:
+        orchestrator._process_clip(
+            "clip.wav", "2026_01_01_00_00_00", model, config, None, None, logger, "model"
+        )
+    fallback.assert_not_called()
+    resolve.assert_not_called()
+    assert result["num_local_positives"] == producer_count
+    assert any(
+        f"numLocalPositives={producer_count}" in call.args[0]
+        for call in logger.info.call_args_list
+    )
+
+
 def test_process_clip_passes_configured_hydrophone_name() -> None:
     """The configured hydrophone name should be passed to the Azure upload."""
     model = Mock()
@@ -353,6 +522,52 @@ def test_process_clip_passes_configured_hydrophone_name() -> None:
             "clip.wav", "2025_01_15_12_00_00", model, config, None, None, Mock(), "model"
         )
     assert upload.call_args.kwargs["hydrophone_name"] == "Bush Point"
+
+
+def test_process_clip_uses_inference_decision_and_logs_local_positive_count(
+    tmp_path,
+) -> None:
+    model = Mock()
+    model.id2label = {0: "water", 1: "resident"}
+    result = {
+        "global_prediction_label": "resident",
+        "global_confidence": 0.42,
+        "global_detection": True,
+        "global_prediction_labels": ["resident"],
+        "num_local_positives": 2,
+        "local_predictions": [1, 1, 0],
+        "local_confidences": [0.9, 0.8, 0.1],
+    }
+    model.predict.return_value = result
+    config = {
+        "hls_hydrophone_id": "rpi_orcasound_lab",
+        "delete_local_wavs": False,
+        "upload_to_azure": True,
+    }
+    logger = Mock()
+    visualizer = Mock()
+    visualizer.write_spectrogram.return_value = str(tmp_path / "clip.png")
+
+    with patch.dict("sys.modules", {"spectrogram_visualizer": visualizer}), patch.object(
+        orchestrator, "upload_detection_to_azure"
+    ) as upload:
+        orchestrator._process_clip(
+            str(tmp_path / "clip.wav"),
+            "2026_01_01_00_00_00",
+            model,
+            config,
+            Mock(),
+            Mock(),
+            logger,
+            "model",
+        )
+
+    assert upload.call_args.args[2] is result
+    assert result["global_confidence"] == 0.42
+    assert any(
+        "numLocalPositives=2" in call.args[0]
+        for call in logger.info.call_args_list
+    )
 
 
 def test_upload_detection_to_azure_skips_existing_blobs(tmp_path) -> None:
