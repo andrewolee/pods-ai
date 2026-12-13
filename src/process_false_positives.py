@@ -60,18 +60,28 @@ TRANSIENT_TERMS = ("bigg", "transient")
 HUMAN_TERMS = ("human", "radio")
 VESSEL_TERMS = ("vessel", "ship", "boat", "train")
 OTHER_TERMS = ("seal","sea lion")
-# "hum"/"electric" use word-boundary regexes, not plain substring checks,
-# since "humpback"/"human" would otherwise falsely match.
+# Word-boundary regexes, not plain substring checks: "humpback"/"human" would otherwise falsely match.
 HUM_TERMS = ("60hz", "60 hz", "60-hz")
 HUM_WORD_PATTERN = re.compile(r"\b(?:hum(?:s|ming|med)?|electric(?:al|ity|ally)?)\b")
-# Word-boundary version of 60Hz, so free text doesn't match inside "160 Hz".
 HUM_FREQUENCY_PATTERN = re.compile(r"\b60[\s-]?hz\b")
-# Blocks the negation gap from crossing a contrast word (e.g. "No vessel but hum...").
 _NO_HUM_GAP_WORD = r"(?!(?:but|however|except|though|yet)\b)\w+"
+_HUM_WORD_ALT = r"(?:hum(?:s|ming|med)?|electric(?:al|ity|ally)?|60[\s-]?hz)"
 NO_HUM_PATTERN = re.compile(
     r"\b(?:no|not|nor)(?:\s+" + _NO_HUM_GAP_WORD + r"){0,2}?"
-    r"\s+(?:hum(?:s|ming|med)?|electric(?:al|ity|ally)?|60[\s-]?hz)\b"
+    r"(?:\s+" + _HUM_WORD_ALT + r")+\b"
 )
+
+
+def _has_unnegated_hum_mention(text: str) -> bool:
+    """True if any hum/60Hz mention in *text* is not itself negated."""
+    negated_spans = [match.span() for match in NO_HUM_PATTERN.finditer(text)]
+    mentions = list(HUM_FREQUENCY_PATTERN.finditer(text)) + list(HUM_WORD_PATTERN.finditer(text))
+    return any(
+        not any(start <= mention.start() and mention.end() <= end for start, end in negated_spans)
+        for mention in mentions
+    )
+
+
 # Priority mirrors podsai_inference.py's live prediction ordering: whale
 # species > sporadic noise (negative) > constant background noise.
 WHALE_CLASSES = {"resident", "transient", "humpback"}
@@ -131,7 +141,7 @@ def get_corrected_class(comments: str, tags: Optional[str]) -> Optional[str]:
     # Detect explicit negations before checking for positive keywords.
     no_humpback = any(term in text for term in NO_HUMPBACK_TERMS)
     no_vessel = any(term in text for term in NO_VESSEL_TERMS)
-    no_hum = bool(NO_HUM_PATTERN.search(text))
+    has_unnegated_hum = _has_unnegated_hum_mention(text)
 
     if any(term in text for term in RESIDENT_TERMS):
         return "resident"
@@ -145,7 +155,7 @@ def get_corrected_class(comments: str, tags: Optional[str]) -> Optional[str]:
         return "jingle"
     if any(term in text for term in HUMAN_TERMS):
         return "human"
-    if (HUM_FREQUENCY_PATTERN.search(text) or HUM_WORD_PATTERN.search(text)) and not no_hum:
+    if has_unnegated_hum:
         return "hum"
     if any(term in text for term in VESSEL_TERMS) and not no_vessel:
         return "vessel"

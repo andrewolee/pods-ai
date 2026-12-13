@@ -158,6 +158,7 @@ class TestGetCorrectedClass:
             ("Electrical noise. No humpback nor vessel.", "hum"),
             ("Boat noise at 160 Hz.", "vessel"),
             ("No vessel but hum is audible.", "hum"),
+            ("No 60 Hz tone. Mechanical hum.", "hum"),
         ],
     )
     def test_comments_negation_respects_other_signals(self, comments, expected_class):
