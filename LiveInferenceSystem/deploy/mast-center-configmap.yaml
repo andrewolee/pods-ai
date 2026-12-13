@@ -12,5 +12,6 @@ data:
     hls_live_delay_buffer: 60
     inference_segment_size: 60
     hls_hydrophone_id: "rpi_mast_center"
+    hls_hydrophone_name: "MaST Center Aquarium"
     upload_to_azure: true
     delete_local_wavs: true

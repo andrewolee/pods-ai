@@ -7,7 +7,7 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("module_name", ["torch", "torchaudio.transforms", "scipy.signal", "audio.data"])
+@pytest.mark.parametrize("module_name", ["torch", "torchaudio.transforms", "scipy.signal"])
 def test_optional_dependency_stub_is_findable(module_name):
     module = sys.modules[module_name]
     assert module.__spec__ is not None

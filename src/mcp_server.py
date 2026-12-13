@@ -368,7 +368,6 @@ def compare_models_on_clip(
             model = get_model_inference(
                 model_type=model_type,
                 model_path=model_path,
-                auto_download=True,
             )
             preds = model.predict(str(path))
             if preds.get("error"):

@@ -55,7 +55,7 @@ def test_shared_cleanup_preserves_files_from_both_manifests(tmp_path):
     dclde_csv = tmp_path / "dclde_60s_samples.csv"
     dclde_csv.write_text(
         CSV_HEADER
-        + "abiotic,rpi_bush_point,2017_01_01_01_00_00_PST,"
+        + "abiotic,rpi_bush_point,2017_01_01_01_00_02_PST,"
         "https://example.org/dclde.wav,dclde,dclde_orcasound_full_recording,100\n",
         encoding="utf-8",
     )
@@ -67,14 +67,14 @@ def test_shared_cleanup_preserves_files_from_both_manifests(tmp_path):
     )
     dclde_path = (
         output_root / "abiotic" /
-        "rpi-bush-point_2017_01_01_01_00_00_PST.wav"
+        "rpi-bush-point_2017_01_01_01_00_02_PST.wav"
     )
     stale_path = output_root / "resident" / "stale.wav"
     for path in (testing_path, dclde_path, stale_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"wav")
     testing_path.with_name(f"{testing_path.name}.audio-start").write_text(
-        "2025_01_01_01_00_00_PST", encoding="utf-8"
+        "2025_01_01_01_00_02_PST", encoding="utf-8"
     )
 
     combined_expected = {

@@ -6,14 +6,12 @@ Unit tests for run_inference.py.
 
 Tests cover:
 - run_inference() with mocked PODS-AI model
-- run_inference() with mocked FastAI model
 - Per-class probability output format and values
 - CLI argument validation (invalid model type)
 - Missing wav file error handling
 - Integration tests with real models (if available)
 """
 
-import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,9 +22,10 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from model_revisions import LATEST_PODSAI_MODEL_REVISION
+
 # Pinned PODS-AI model revision for integration-test stability.
 PODSAI_TEST_MODEL_ID = "davethaler/whale-call-detector"
-from model_revisions import LATEST_PODSAI_MODEL_REVISION, PODSAI_WAV2VEC2_MODEL_REVISION
 
 
 # ---------------------------------------------------------------------------
@@ -40,22 +39,6 @@ def _make_wav(duration_s: int = 5, sr: int = 16000) -> str:
     sf.write(f.name, samples, sr)
     f.close()
     return f.name
-
-
-def _make_fastai_model_mock(global_prediction: int = 1, global_confidence: float = 0.75,
-                             num_local: int = 5) -> MagicMock:
-    """Return a mock FastAI model whose predict() returns a binary result."""
-    mock_model = MagicMock()
-    local_confidences = [0.8] * num_local
-    mock_model.predict.return_value = {
-        "local_predictions": [global_prediction] * num_local,
-        "local_confidences": local_confidences,
-        "global_prediction": global_prediction,
-        "global_confidence": global_confidence,
-        "hop_duration": 1.0,
-        "segment_duration": 3.0,
-    }
-    return mock_model
 
 
 def _make_podsai_model_mock(num_local: int = 10) -> MagicMock:
@@ -75,6 +58,8 @@ def _make_podsai_model_mock(num_local: int = 10) -> MagicMock:
     }
     mock_model.label2id = {v: k for k, v in mock_model.id2label.items()}
     mock_model.threshold = 0.5
+    mock_model.aggregation_strategy = "default"
+    mock_model.segment_threshold = 0.5
 
     # Simulate most windows predicting "resident" (1) with confidence above threshold,
     # and a few predicting "water" (0) with confidence below threshold.
@@ -176,26 +161,36 @@ def model_inference_helper(label: str, wav_file: str, model_type: str, model_pat
     return result
 
 
-
-def _verify_fastai_result_structure(result: dict) -> None:
-    """Verify FastAI result has expected structure and valid values."""
+def _verify_binary_result_structure(result: dict) -> None:
+    """Verify binary inference results have valid structure and values."""
     assert "probabilities" in result
     assert "global_prediction_label" in result
     assert "global_confidence" in result
-
-    # Verify binary classes.
-    assert set(result["probabilities"].keys()) == {"other", "resident"}
-
-    # Verify probabilities sum to 1.0.
-    total_prob = sum(result["probabilities"].values())
-    assert abs(total_prob - 1.0) < 1e-3
-
-    # Verify all values in valid range.
-    for prob in result["probabilities"].values():
-        assert 0.0 <= prob <= 1.0
-
+    assert set(result["probabilities"]) == {"other", "resident"}
+    assert abs(sum(result["probabilities"].values()) - 1.0) < 1e-3
+    assert all(0.0 <= value <= 1.0 for value in result["probabilities"].values())
     assert 0.0 <= result["global_confidence"] <= 1.0
     assert result["global_prediction_label"] in {"other", "resident"}
+
+
+def _print_binary_result(result: dict, label: str = "") -> None:
+    """Print binary inference results for debugging."""
+    prefix = f"Binary inference results{f' on {label}' if label else ''}:"
+    print(f"\n{prefix}")
+    print(f"  Global prediction: {result['global_prediction_label']}")
+    print(f"  Global confidence: {result['global_confidence']:.4f}")
+    print(f"  Probabilities: {result['probabilities']}")
+
+
+def _verify_binary_prediction(result: dict, audio_type: str) -> None:
+    """Verify binary inference predicts resident only for resident audio."""
+    expected = "resident" if audio_type == "resident" else "other"
+    actual = result["global_prediction_label"]
+    assert actual == expected, (
+        f"Binary model predicted '{actual}' for {audio_type} audio, "
+        f"but expected '{expected}'"
+    )
+
 
 
 def _verify_podsai_result_structure(result: dict) -> None:
@@ -221,15 +216,6 @@ def _verify_podsai_result_structure(result: dict) -> None:
     assert result["global_prediction_label"] in expected_classes
 
 
-def _print_fastai_result(result: dict, label: str = "") -> None:
-    """Print FastAI inference results for debugging."""
-    prefix = f"FastAI inference results{f' on {label}' if label else ''}:"
-    print(f"\n{prefix}")
-    print(f"  Global prediction: {result['global_prediction_label']}")
-    print(f"  Global confidence: {result['global_confidence']:.4f}")
-    print(f"  Probabilities: {result['probabilities']}")
-
-
 def _print_podsai_result(result: dict, label: str = "") -> None:
     """Print PODS-AI inference results for debugging."""
     prefix = f"PODS-AI inference results{f' on {label}' if label else ''}:"
@@ -239,21 +225,6 @@ def _print_podsai_result(result: dict, label: str = "") -> None:
     print("  Probabilities:")
     for class_label, prob in sorted(result["probabilities"].items()):
         print(f"    {class_label}: {prob:.4f}")
-
-
-def _verify_fastai_prediction(result: dict, audio_type: str) -> None:
-    """
-    Verify FastAI model predicted the correct class for the audio type.
-
-    For non-resident audio, expect "other".
-    """
-    expected = "resident" if audio_type == "resident" else "other"
-
-    actual = result["global_prediction_label"]
-    assert actual == expected, (
-        f"FastAI model predicted '{actual}' for {audio_type} audio, "
-        f"but expected '{expected}'"
-    )
 
 
 def _verify_podsai_prediction(result: dict, audio_type: str, allow_category_match: bool = False) -> None:
@@ -548,95 +519,6 @@ class TestRunInferencePodsAI:
             Path(wav_path).unlink(missing_ok=True)
 
 
-class TestRunInferenceFastAI:
-    """Tests for run_inference() with a mocked FastAI model."""
-
-    def test_returns_expected_keys(self):
-        """run_inference with fastai returns a dict with the required keys."""
-        wav_path = _make_wav()
-        try:
-            mock_model = _make_fastai_model_mock()
-            with patch("run_inference.get_model_inference", return_value=mock_model):
-                from run_inference import run_inference
-                result = run_inference(wav_path, model_type="fastai", model_path="./model")
-
-            assert "probabilities" in result
-            assert "global_prediction_label" in result
-            assert "global_confidence" in result
-        finally:
-            Path(wav_path).unlink(missing_ok=True)
-
-    def test_probabilities_contain_two_classes(self):
-        """FastAI output should contain exactly 'other' and 'resident' classes."""
-        wav_path = _make_wav()
-        try:
-            mock_model = _make_fastai_model_mock()
-            with patch("run_inference.get_model_inference", return_value=mock_model):
-                from run_inference import run_inference
-                result = run_inference(wav_path, model_type="fastai", model_path="./model")
-
-            assert set(result["probabilities"].keys()) == {"other", "resident"}
-        finally:
-            Path(wav_path).unlink(missing_ok=True)
-
-    def test_fastai_probabilities_sum_to_one(self):
-        """'other' and 'resident' probabilities should sum to 1.0."""
-        wav_path = _make_wav()
-        try:
-            mock_model = _make_fastai_model_mock(global_confidence=0.75, num_local=5)
-            with patch("run_inference.get_model_inference", return_value=mock_model):
-                from run_inference import run_inference
-                result = run_inference(wav_path, model_type="fastai", model_path="./model")
-
-            total = sum(result["probabilities"].values())
-            assert abs(total - 1.0) < 1e-3
-        finally:
-            Path(wav_path).unlink(missing_ok=True)
-
-    def test_global_prediction_resident_when_positive(self):
-        """When global_prediction=1, global_prediction_label should be 'resident'."""
-        wav_path = _make_wav()
-        try:
-            mock_model = _make_fastai_model_mock(global_prediction=1, global_confidence=0.8)
-            with patch("run_inference.get_model_inference", return_value=mock_model):
-                from run_inference import run_inference
-                result = run_inference(wav_path, model_type="fastai", model_path="./model")
-
-            assert result["global_prediction_label"] == "resident"
-            assert abs(result["global_confidence"] - 0.8) < 1e-6
-        finally:
-            Path(wav_path).unlink(missing_ok=True)
-
-    def test_global_prediction_other_when_negative(self):
-        """When global_prediction=0, global_prediction_label should be 'other'."""
-        wav_path = _make_wav()
-        try:
-            mock_model = _make_fastai_model_mock(global_prediction=0, global_confidence=0.0)
-            with patch("run_inference.get_model_inference", return_value=mock_model):
-                from run_inference import run_inference
-                result = run_inference(wav_path, model_type="fastai", model_path="./model")
-
-            assert result["global_prediction_label"] == "other"
-        finally:
-            Path(wav_path).unlink(missing_ok=True)
-
-    def test_defaults_model_path_to_dot_model(self):
-        """When model_path is None for fastai, get_model_inference is called with './model'."""
-        wav_path = _make_wav()
-        try:
-            mock_model = _make_fastai_model_mock()
-            with patch("run_inference.get_model_inference", return_value=mock_model) as mock_factory:
-                from run_inference import run_inference
-                run_inference(wav_path, model_type="fastai", model_path=None)
-
-            mock_factory.assert_called_once()
-            call_kwargs = mock_factory.call_args
-            assert call_kwargs.kwargs.get("model_path") == "./model" or \
-                   (call_kwargs.args and "./model" in call_kwargs.args)
-        finally:
-            Path(wav_path).unlink(missing_ok=True)
-
-
 class TestRunInferenceOrcaHello:
     """Tests for run_inference() with a mocked OrcaHello SRKW model."""
 
@@ -888,13 +770,13 @@ class TestMainCLI:
     def test_main_returns_one_when_wav_not_found(self, tmp_path):
         """main() returns exit code 1 when the wav file does not exist."""
         nonexistent = str(tmp_path / "nonexistent.wav")
-        with patch("sys.argv", ["run_inference.py", nonexistent, "--model", "fastai", "--model-path", "./model"]):
+        with patch("sys.argv", ["run_inference.py", nonexistent, "--model", "podsai", "--model-path", "./model"]):
             from run_inference import main
             assert main() == 1
 
     def test_main_returns_one_when_no_wav_or_download_args(self):
         """main() returns exit code 1 when neither wav_file nor download args are provided."""
-        with patch("sys.argv", ["run_inference.py", "--model", "fastai", "--model-path", "./model"]):
+        with patch("sys.argv", ["run_inference.py", "--model", "podsai", "--model-path", "./model"]):
             from run_inference import main
             assert main() == 1
 
@@ -902,7 +784,7 @@ class TestMainCLI:
         """main() returns exit code 1 when only one of download args is provided."""
         with patch(
             "sys.argv",
-            ["run_inference.py", "--node-name", "rpi_sunset_bay", "--model", "fastai", "--model-path", "./model"],
+            ["run_inference.py", "--node-name", "rpi_sunset_bay", "--model", "podsai", "--model-path", "./model"],
         ):
             from run_inference import main
             assert main() == 1
@@ -920,7 +802,7 @@ class TestMainCLI:
                 "--start-timestamp-utc",
                 "2025-01-15T20:29:00Z",
                 "--model",
-                "fastai",
+                "podsai",
                 "--model-path",
                 "./model",
             ],
@@ -942,7 +824,7 @@ class TestMainCLI:
                     "--end-timestamp-str",
                     "2025_01_15_12_30_00_PST",
                     "--model",
-                    "fastai",
+                    "podsai",
                     "--model-path",
                     "./model",
                 ],
@@ -956,8 +838,8 @@ class TestMainCLI:
         """main() returns exit code 0 on successful inference."""
         wav_path = _make_wav()
         try:
-            mock_model = _make_fastai_model_mock()
-            with patch("sys.argv", ["run_inference.py", wav_path, "--model", "fastai", "--model-path", "./model"]), \
+            mock_model = _make_podsai_model_mock()
+            with patch("sys.argv", ["run_inference.py", wav_path, "--model", "podsai", "--model-path", "./model"]), \
                  patch("run_inference.get_model_inference", return_value=mock_model):
                 from run_inference import main
                 assert main() == 0
@@ -994,7 +876,7 @@ class TestMainCLI:
         """main() can download wav when --node-name and --end-timestamp-str are provided."""
         wav_path = _make_wav()
         try:
-            mock_model = _make_fastai_model_mock()
+            mock_model = _make_podsai_model_mock()
             with patch(
                 "sys.argv",
                 [
@@ -1004,7 +886,7 @@ class TestMainCLI:
                     "--end-timestamp-str",
                     "2025_01_15_12_30_00_PST",
                     "--model",
-                    "fastai",
+                    "podsai",
                     "--model-path",
                     "./model",
                 ],
@@ -1027,7 +909,7 @@ class TestMainCLI:
         """main() requests a 3-second training clip ending at the given timestamp."""
         wav_path = _make_wav()
         try:
-            mock_model = _make_fastai_model_mock()
+            mock_model = _make_podsai_model_mock()
             with patch(
                 "sys.argv",
                 [
@@ -1039,7 +921,7 @@ class TestMainCLI:
                     "--set",
                     "training",
                     "--model",
-                    "fastai",
+                    "podsai",
                     "--model-path",
                     "./model",
                 ],
@@ -1062,7 +944,7 @@ class TestMainCLI:
         """main() can download wav when --node-name and --start-timestamp-utc are provided."""
         wav_path = _make_wav()
         try:
-            mock_model = _make_fastai_model_mock()
+            mock_model = _make_podsai_model_mock()
             with patch(
                 "sys.argv",
                 [
@@ -1072,7 +954,7 @@ class TestMainCLI:
                     "--start-timestamp-utc",
                     "2025-01-15T20:29:00Z",
                     "--model",
-                    "fastai",
+                    "podsai",
                     "--model-path",
                     "./model",
                 ],
@@ -1095,7 +977,7 @@ class TestMainCLI:
         """main() requests a 3-second clip when --set training is given."""
         wav_path = _make_wav()
         try:
-            mock_model = _make_fastai_model_mock()
+            mock_model = _make_podsai_model_mock()
             with patch(
                 "sys.argv",
                 [
@@ -1107,7 +989,7 @@ class TestMainCLI:
                     "--set",
                     "training",
                     "--model",
-                    "fastai",
+                    "podsai",
                     "--model-path",
                     "./model",
                 ],
@@ -1134,7 +1016,7 @@ class TestMainCLI:
                 "--end-timestamp-str",
                 "2025_01_15_12_30_00_PST",
                 "--model",
-                "fastai",
+                "podsai",
                 "--model-path",
                 "./model",
             ],
@@ -1146,12 +1028,41 @@ class TestMainCLI:
         """main() returns exit code 1 when run_inference raises ValueError."""
         wav_path = _make_wav()
         try:
-            # Calling with an unknown model type should raise ValueError.
-            with patch("sys.argv", ["run_inference.py", wav_path, "--model", "unknown_model"]):
+            with patch("sys.argv", ["run_inference.py", wav_path]), \
+                 patch("run_inference.run_inference", side_effect=ValueError("invalid input")):
                 from run_inference import main
                 assert main() == 1
         finally:
             Path(wav_path).unlink(missing_ok=True)
+
+    def test_invalid_model_is_rejected_before_download(self, capsys):
+        """Unsupported models must not trigger audio acquisition."""
+        with patch("sys.argv", [
+            "run_inference.py", "--node-name", "rpi_sunset_bay",
+            "--start-timestamp-utc", "2025-01-15T20:29:00Z",
+            "--model", "unknown_model",
+        ]), patch("run_inference.download_audio_from_start_utc") as download:
+            from run_inference import main
+            with pytest.raises(SystemExit) as exc:
+                main()
+            assert exc.value.code == 2
+            assert "invalid choice" in capsys.readouterr().err
+            download.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("model_args", "expected"), [([], "podsai"), (["--model", "podsai"], "podsai"),
+                                     (["--model", "orcahello"], "orcahello")]
+    )
+    def test_supported_models_reach_inference(self, tmp_path, model_args, expected):
+        """The default and both explicit model selections reach inference."""
+        wav_path = tmp_path / "input.wav"
+        wav_path.touch()
+        with patch("sys.argv", ["run_inference.py", str(wav_path), *model_args]), \
+             patch("run_inference.run_inference", return_value={}) as inference, \
+             patch("run_inference.print_results"):
+            from run_inference import main
+            assert main() == 0
+            assert inference.call_args.kwargs["model_type"] == expected
 
     def test_print_results_output_contains_class_names(self, capsys):
         """print_results() writes class names to stdout."""
@@ -1161,11 +1072,11 @@ class TestMainCLI:
             "global_prediction_label": "resident",
             "global_confidence": 0.7,
         }
-        print_results(results, "fastai")
+        print_results(results, "podsai")
         captured = capsys.readouterr()
         assert "other" in captured.out
         assert "resident" in captured.out
-        assert "fastai" in captured.out
+        assert "podsai" in captured.out
         assert "0.7000" in captured.out
 
     def test_print_results_outputs_positive_segment_summary_for_podsai(self, capsys):
@@ -1249,21 +1160,6 @@ class TestIntegrationWithRealModels:
     """
 
     # Shared fixtures for model paths.
-    @pytest.fixture
-    def fastai_model_path(self) -> str:
-        """Path to the FastAI model directory."""
-        path = Path("model")
-        if not path.exists():
-            # Attempt to download the model automatically before skipping.
-            from model_inference import download_model_if_needed
-            try:
-                download_model_if_needed(str(path))
-            except Exception as e:
-                pytest.skip(f"FastAI model download failed: {e}")
-            if not path.exists():
-                pytest.skip(f"FastAI model directory not found: {path}")
-        return str(path)
-
     @pytest.fixture
     def podsai_model_path(self) -> str:
         """Path to local PODS-AI model or a pinned Hub snapshot fallback."""
@@ -1358,48 +1254,16 @@ class TestIntegrationWithRealModels:
         """Path to a real 60-second bird/signal wav file for testing."""
         return self._get_testing_wav_path("bird")
 
-    # Parametrized tests for FastAI model on different audio types.
-    @pytest.mark.parametrize("label,wav_file,xfail_reason", [
-        ("resident", "rpi-sunset-bay_2026_01_08_01_52_39_PST.wav", None),
-        ("transient", "rpi-orcasound-lab_2024_12_29_13_37_23_PST.wav",
-         "FastAI binary model may predict resident on transient clips"),
-        ("humpback", "rpi-orcasound-lab_2023_10_28_08_08_03_PST.wav", None),
-        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_54_PST.wav", "FastAI binary model may predict vessel as resident"),
-        ("water", "rpi-andrews-bay_2026_08_30_02_22_52_PST.wav", None),
-        ("human", "rpi-sunset-bay_2024_07_19_12_50_08_PST.wav", None),
-        ("jingle", "rpi-bush-point_2026_07_19_09_54_48_PST.wav", "FastAI binary model may predict jingle as resident"),
-        ("bird", "rpi-bush-point_2026_08_09_17_36_48_PST.wav", None),
-    ])
-    def test_fastai_model_inference(
-        self,
-        label: str,
-        wav_file: str,
-        xfail_reason: Optional[str],
-        fastai_model_path: str,
-        request: pytest.FixtureRequest
-    ) -> None:
-        """Test FastAI model inference on various audio types."""
-
-        # Apply xfail marker if this test case is expected to fail.
-        if xfail_reason:
-            request.node.add_marker(pytest.mark.xfail(reason=xfail_reason, strict=False))
-
-        result = model_inference_helper(label, wav_file, "fastai", fastai_model_path)
-
-        _verify_fastai_result_structure(result)
-        _verify_fastai_prediction(result, label)
-        _print_fastai_result(result, label)
-
     # Parametrized tests for PODS-AI model on different audio types.
     @pytest.mark.parametrize("label,wav_file,xfail_reason", [
-        ("resident", "rpi-sunset-bay_2026_01_08_01_52_39_PST.wav", None),
-        ("transient", "rpi-orcasound-lab_2025_01_02_10_12_24_PST.wav", None),
-        ("humpback", "rpi-orcasound-lab_2025_01_05_21_18_05_PST.wav", None),
-        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_54_PST.wav", None),
-        ("water", "rpi-bush-point_2025_06_29_18_23_17_PST.wav", "PODS-AI model may misclassify water as vessel"),
-        ("human", "rpi-sunset-bay_2024_07_19_12_50_08_PST.wav", None),
-        ("jingle", "rpi-bush-point_2026_07_19_09_54_48_PST.wav", None),
-        ("bird", "rpi-bush-point_2026_08_09_17_36_48_PST.wav", "PODS-AI model may misclassify bird as jingle"),
+        ("resident", "rpi-sunset-bay_2026_01_08_01_52_41_PST.wav", None),
+        ("transient", "rpi-orcasound-lab_2025_01_02_10_12_26_PST.wav", None),
+        ("humpback", "rpi-orcasound-lab_2025_01_05_21_18_07_PST.wav", None),
+        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_56_PST.wav", None),
+        ("water", "rpi-bush-point_2025_06_29_18_23_19_PDT.wav", "PODS-AI model may misclassify water as vessel"),
+        ("human", "rpi-sunset-bay_2024_07_19_12_50_10_PDT.wav", None),
+        ("jingle", "rpi-bush-point_2026_07_19_09_54_50_PDT.wav", None),
+        ("bird", "rpi-port-townsend_2026_08_07_10_05_51_PDT.wav", "PODS-AI model may misclassify bird as jingle"),
     ])
     def test_podsai_model_inference(
         self,
@@ -1424,14 +1288,14 @@ class TestIntegrationWithRealModels:
 
     # Parametrized tests for the exported PODS-AI ONNX model on different audio types.
     @pytest.mark.parametrize("label,wav_file,xfail_reason", [
-        ("resident", "rpi-sunset-bay_2026_01_08_01_52_39_PST.wav", None),
-        ("transient", "rpi-orcasound-lab_2025_01_02_10_12_24_PST.wav", None),
-        ("humpback", "rpi-orcasound-lab_2025_01_05_21_18_05_PST.wav", None),
-        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_54_PST.wav", None),
-        ("water", "rpi-bush-point_2025_06_29_18_23_17_PST.wav", "PODS-AI model may misclassify water as vessel"),
-        ("human", "rpi-sunset-bay_2024_07_19_12_50_08_PST.wav", None),
-        ("jingle", "rpi-bush-point_2026_07_19_09_54_48_PST.wav", None),
-        ("bird", "rpi-bush-point_2026_08_09_17_36_48_PST.wav", "PODS-AI model may misclassify bird as jingle"),
+        ("resident", "rpi-sunset-bay_2026_01_08_01_52_41_PST.wav", None),
+        ("transient", "rpi-orcasound-lab_2025_01_02_10_12_26_PST.wav", None),
+        ("humpback", "rpi-orcasound-lab_2025_01_05_21_18_07_PST.wav", None),
+        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_56_PST.wav", None),
+        ("water", "rpi-bush-point_2025_06_29_18_23_19_PDT.wav", "PODS-AI model may misclassify water as vessel"),
+        ("human", "rpi-sunset-bay_2024_07_19_12_50_10_PDT.wav", None),
+        ("jingle", "rpi-bush-point_2026_07_19_09_54_50_PDT.wav", None),
+        ("bird", "rpi-port-townsend_2026_08_07_10_05_51_PDT.wav", "PODS-AI model may misclassify bird as jingle"),
     ])
     def test_podsai_onnx_model_inference(
         self,
@@ -1456,21 +1320,21 @@ class TestIntegrationWithRealModels:
 
     # Parametrized CLI integration tests.
     @pytest.mark.parametrize("label,wav_file,model_type,model_path_fixture", [
-        ("resident", "rpi-sunset-bay_2026_01_08_01_52_41_PST.wav", "fastai", "fastai_model_path"),
+        ("resident", "rpi-sunset-bay_2026_01_08_01_52_41_PST.wav", "orcahello", "orcahello_model_path"),
         ("resident", "rpi-sunset-bay_2026_01_08_01_52_41_PST.wav", "podsai", "podsai_model_path"),
-        ("transient", "rpi-orcasound-lab_2024_12_29_13_37_25_PST.wav", "fastai", "fastai_model_path"),
-        ("transient", "rpi-orcasound-lab_2024_12_29_13_37_25_PST.wav", "podsai", "podsai_model_path"),
-        ("humpback", "rpi-orcasound-lab_2023_10_28_08_08_05_PST.wav", "fastai", "fastai_model_path"),
-        ("humpback", "rpi-orcasound-lab_2023_10_28_08_08_05_PST.wav", "podsai", "podsai_model_path"),
-        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_56_PST.wav", "fastai", "fastai_model_path"),
+        ("transient", "rpi-orcasound-lab_2024_12_31_15_44_07_PST.wav", "orcahello", "orcahello_model_path"),
+        ("transient", "rpi-orcasound-lab_2024_12_31_15_44_07_PST.wav", "podsai", "podsai_model_path"),
+        ("humpback", "rpi-orcasound-lab_2023_10_28_08_08_05_PDT.wav", "orcahello", "orcahello_model_path"),
+        ("humpback", "rpi-orcasound-lab_2023_10_28_08_08_05_PDT.wav", "podsai", "podsai_model_path"),
+        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_56_PST.wav", "orcahello", "orcahello_model_path"),
         ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_56_PST.wav", "podsai", "podsai_model_path"),
-        ("water", "rpi-andrews-bay_2026_08_30_02_22_54_PST.wav", "fastai", "fastai_model_path"),
-        ("water", "rpi-andrews-bay_2026_08_30_02_22_54_PST.wav", "podsai", "podsai_model_path"),
-        ("human", "rpi-sunset-bay_2024_07_19_12_50_10_PST.wav", "fastai", "fastai_model_path"),
-        ("human", "rpi-sunset-bay_2024_07_19_12_50_10_PST.wav", "podsai", "podsai_model_path"),
-        ("jingle", "rpi-bush-point_2026_07_19_09_54_50_PST.wav", "fastai", "fastai_model_path"),
-        ("jingle", "rpi-bush-point_2026_07_19_09_54_50_PST.wav", "podsai", "podsai_model_path"),
-        ("bird", "rpi-port-townsend_2026_08_07_10_05_51_PDT.wav", "fastai", "fastai_model_path"),
+        ("water", "rpi-andrews-bay_2026_08_30_02_22_54_PDT.wav", "orcahello", "orcahello_model_path"),
+        ("water", "rpi-andrews-bay_2026_08_30_02_22_54_PDT.wav", "podsai", "podsai_model_path"),
+        ("human", "rpi-sunset-bay_2024_07_19_12_50_10_PDT.wav", "orcahello", "orcahello_model_path"),
+        ("human", "rpi-sunset-bay_2024_07_19_12_50_10_PDT.wav", "podsai", "podsai_model_path"),
+        ("jingle", "rpi-bush-point_2026_07_19_09_54_50_PDT.wav", "orcahello", "orcahello_model_path"),
+        ("jingle", "rpi-bush-point_2026_07_19_09_54_50_PDT.wav", "podsai", "podsai_model_path"),
+        ("bird", "rpi-port-townsend_2026_08_07_10_05_51_PDT.wav", "orcahello", "orcahello_model_path"),
         ("bird", "rpi-port-townsend_2026_08_07_10_05_51_PDT.wav", "podsai", "podsai_model_path"),
     ])
     def test_cli_integration(
@@ -1517,18 +1381,18 @@ class TestIntegrationWithRealModels:
         return hub_id
 
     @pytest.mark.parametrize("label,wav_file,xfail_reason", [
-        ("resident", "rpi-sunset-bay_2026_01_08_01_52_39_PST.wav", None),
-        ("transient", "rpi-orcasound-lab_2024_12_29_13_37_23_PST.wav",
-         "OrcaHello SRKW detector may predict resident on transient clips"),
-        ("humpback", "rpi-orcasound-lab_2023_10_28_08_08_03_PST.wav", None),
-        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_54_PST.wav",
+        ("resident", "rpi-sunset-bay_2026_01_08_01_52_41_PST.wav", None),
+        ("transient", "rpi-andrews-bay_2026_11_07_11_01_53_PST.wav", None),
+        ("humpback", "rpi-orcasound-lab_2023_10_28_08_08_05_PDT.wav", None),
+        ("vessel", "rpi-orcasound-lab_2025_11_30_12_53_56_PST.wav",
          "OrcaHello SRKW detector may predict resident on vessel noise clips"),
-        ("water", "rpi-andrews-bay_2026_08_30_02_22_52_PST.wav", None),
-        ("human", "rpi-sunset-bay_2024_07_19_12_50_08_PST.wav",
+        ("water", "rpi-andrews-bay_2026_08_30_02_22_54_PDT.wav", None),
+        ("human", "rpi-sunset-bay_2024_07_19_12_50_10_PDT.wav",
          "OrcaHello SRKW detector may predict resident on human voice clips"),
-        ("jingle", "rpi-bush-point_2026_07_19_09_54_48_PST.wav",
+        ("jingle", "rpi-bush-point_2026_07_19_09_54_50_PDT.wav",
          "OrcaHello SRKW detector may predict resident on jingle clips"),
-        ("bird", "rpi-bush-point_2026_08_09_17_36_48_PST.wav", None),
+        ("bird", "rpi-port-townsend_2026_08_07_10_05_51_PDT.wav",
+         "OrcaHello SRKW detector may predict resident on bird clips"),
     ])
     def test_orcahello_model_inference(
         self,
@@ -1546,6 +1410,167 @@ class TestIntegrationWithRealModels:
         result = model_inference_helper(label, wav_file, "orcahello", orcahello_model_path)
 
         # OrcaHello is a binary model: "resident" or "other".
-        _verify_fastai_result_structure(result)
-        _verify_fastai_prediction(result, label)
-        _print_fastai_result(result, f"orcahello-{label}")
+        _verify_binary_result_structure(result)
+        _verify_binary_prediction(result, label)
+        _print_binary_result(result, f"orcahello-{label}")
+
+
+def test_run_inference_forwards_split_threshold_options():
+    from run_inference import run_inference
+
+    wav_path = _make_wav()
+    model = _make_podsai_model_mock()
+    options = {
+        "segment_threshold": 0.6,
+        "aggregation_threshold": 0.5,
+        "require_n_positive_segments": 2,
+        "use_strict_require_n": False,
+    }
+    try:
+        with patch("run_inference.get_model_inference", return_value=model) as load_model:
+            run_inference(wav_path, model_path="example/model", **options)
+        load_model.assert_called_once_with(
+            model_type="podsai",
+            model_path="example/model",
+            model_revision=None,
+            **options,
+        )
+    finally:
+        Path(wav_path).unlink(missing_ok=True)
+
+
+def test_run_inference_rejects_split_thresholds_for_onnx():
+    from run_inference import run_inference
+
+    with patch("run_inference.get_model_inference") as load_model:
+        with pytest.raises(ValueError, match="not currently supported with ONNX"):
+            run_inference(
+                "clip.wav",
+                model_path="model.onnx",
+                segment_threshold=0.6,
+            )
+    load_model.assert_not_called()
+
+
+def test_cli_forwards_split_threshold_options(tmp_path):
+    from run_inference import main
+
+    wav_path = _make_wav()
+    model = _make_podsai_model_mock()
+    try:
+        with patch(
+            "sys.argv",
+            [
+                "run_inference.py",
+                wav_path,
+                "--model-path", "example/model",
+                "--segment-threshold", "0.6",
+                "--aggregation-threshold", "0.5",
+                "--require-n-positive-segments", "2",
+                "--no-use-strict-require-n",
+            ],
+        ), patch("run_inference.get_model_inference", return_value=model) as load_model:
+            assert main() == 0
+
+        assert load_model.call_args.kwargs["segment_threshold"] == 0.6
+        assert load_model.call_args.kwargs["aggregation_threshold"] == 0.5
+        assert load_model.call_args.kwargs["require_n_positive_segments"] == 2
+        assert load_model.call_args.kwargs["use_strict_require_n"] is False
+    finally:
+        Path(wav_path).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("strategy,segment_threshold,expected_count", [
+    ("default", 0.9, 0),
+    ("mean_thresholded", 0.9, 0),
+    ("mean_top_k", 0.9, 0),
+    ("mean_thresholded", None, 2),
+    ("default", None, 2),
+    ("mean_top_k", 0.0, 2),
+])
+def test_reported_positive_segments_use_effective_local_threshold(
+    tmp_path, strategy, segment_threshold, expected_count,
+):
+    """Reported segment details follow the same threshold precedence as predict()."""
+    from run_inference import run_inference
+
+    wav_path = tmp_path / "clip.wav"
+    sf.write(wav_path, np.zeros(16000, dtype=np.float32), 16000)
+    model = _make_podsai_model_mock()
+    model.aggregation_strategy = strategy
+    model.segment_threshold = segment_threshold
+    model.predict.return_value.update(
+        local_predictions=[1, 1], local_confidences=[0.6, 0.6]
+    )
+
+    result = run_inference(str(wav_path), inference_model=model)
+
+    assert result["positive_segments_count"] == expected_count
+    assert len(result["positive_segments"]) == expected_count
+
+
+@pytest.mark.parametrize("local_flag,global_flag", [
+    ("--segment-threshold", "--aggregation-threshold"),
+])
+def test_cli_local_threshold_excludes_segments_below_threshold(tmp_path, local_flag, global_flag):
+    """The CLI reports no positives below an explicitly configured local cutoff."""
+    from run_inference import main
+
+    wav_path = tmp_path / "clip.wav"
+    sf.write(wav_path, np.zeros(16000, dtype=np.float32), 16000)
+    model = _make_podsai_model_mock()
+    model.segment_threshold = 0.9
+    model.predict.return_value.update(
+        local_predictions=[1, 1], local_confidences=[0.6, 0.6]
+    )
+
+    with patch("sys.argv", [
+        "run_inference.py", str(wav_path), local_flag, "0.9", global_flag, "0.8",
+    ]), patch("run_inference.get_model_inference", return_value=model) as loader, patch(
+        "run_inference.print_results"
+    ) as print_results:
+        assert main() == 0
+
+    assert model.threshold == 0.5
+    assert loader.call_args.kwargs["segment_threshold"] == 0.9
+    assert loader.call_args.kwargs["aggregation_threshold"] == 0.8
+    assert "pred_local_threshold" not in loader.call_args.kwargs
+    assert "pred_global_threshold" not in loader.call_args.kwargs
+    result = print_results.call_args.args[0]
+    assert result["positive_segments_count"] == 0
+    assert result["positive_segments"] == []
+
+
+@pytest.mark.parametrize("flag,expected", [
+    (None, None), ("--use-strict-require-n", True), ("--no-use-strict-require-n", False),
+])
+def test_cli_boolean_matches_variant_configuration(tmp_path, flag, expected):
+    """Standalone flags and embedded key/value booleans preserve the same value."""
+    from compare_models import parse_podsai_variant
+    from run_inference import main
+
+    wav_path = tmp_path / "clip.wav"
+    sf.write(wav_path, np.zeros(16000, dtype=np.float32), 16000)
+    argv = ["run_inference.py", str(wav_path), "--require-n-positive-segments", "2"]
+    if flag:
+        argv.append(flag)
+    with patch("sys.argv", argv), patch("run_inference.run_inference", return_value={}) as run, patch(
+        "run_inference.print_results"
+    ):
+        assert main() == 0
+    assert run.call_args.kwargs["use_strict_require_n"] is expected
+    spec = "strict=default,require_n_positive_segments=2"
+    if expected is not None:
+        spec += ",use_strict_require_n=" + str(expected).lower()
+    _, config = parse_podsai_variant(spec)
+    assert config.get("use_strict_require_n") is expected
+
+
+@pytest.mark.parametrize("flag", ["--pred-local-threshold", "--pred-global-threshold"])
+def test_unpublished_threshold_aliases_are_rejected(flag):
+    """Use the existing canonical CLI pair instead of new duplicate spellings."""
+    from run_inference import main
+
+    with patch("sys.argv", ["run_inference.py", "clip.wav", flag, "0.5"]), pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2

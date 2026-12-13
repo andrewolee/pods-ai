@@ -5,7 +5,7 @@ Pytest configuration for pods-ai unit tests.
 
 Adds the src directory to sys.path so that modules under src can
 be imported directly, and mocks heavy dependencies (ML, audio) that are not
-needed for unit tests so the suite can run without a full GPU/fastai environment.
+needed for unit tests so the suite can run without a full ML environment.
 """
 import sys
 import wave
@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 sys.path.insert(0, str(Path(__file__).parent.parent / 'bootstrap' / 'src'))
 sys.path.insert(0, str(Path(__file__).parent.parent / 'src'))
 
-# Packages that are either heavy (torch/fastai) or optional in this
+# Packages that are either heavy (ML frameworks) or optional in this
 # environment. Each is stubbed out only when it cannot be genuinely imported.
 _OPTIONAL_DEPS = [
     'azure',
@@ -37,8 +37,6 @@ _OPTIONAL_DEPS = [
     'torchvision',
     'torchaudio',
     'torchaudio.transforms',
-    'fastai',
-    'fastai.basic_train',
     'pydub',
     'pydub.audio_segment',
     'librosa',
@@ -47,17 +45,12 @@ _OPTIONAL_DEPS = [
     'scipy.signal',
     'huggingface_hub',
     'yaml',
-    'audio',
-    'audio.data',
 ]
 _OPTIONAL_PACKAGE_DEPS = {
-    'audio',
-    'audio.data',
     'azure',
     'azure.cosmos',
     'azure.storage.blob',
     'dotenv',
-    'fastai',
     'huggingface_hub',
     'librosa',
     'numpy',
@@ -98,10 +91,6 @@ for _dep in _OPTIONAL_DEPS:
                     return torch.zeros((frame_count, num_mel_bins), dtype=torch.float32)
 
                 _stub.compliance.kaldi.fbank = _stub_fbank
-            elif _dep == 'audio.data':
-                _stub.AudioList = MagicMock()
-                _stub.AudioConfig = MagicMock()
-                _stub.SpectrogramConfig = MagicMock()
             elif _dep == 'pydub':
                 class _StubAudioSegment:
                     """Small PCM WAV segment used when pydub cannot import."""

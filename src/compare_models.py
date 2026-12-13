@@ -34,9 +34,13 @@ from model_inference import get_model_inference
 from model_revisions import (
     LATEST_PODSAI_MODEL_REVISION,
     PREVIOUS_PODSAI_MODEL_REVISION,
-    PODSAI_WAV2VEC2_MODEL_REVISION,
 )
 from run_inference import run_inference
+from testing_dataset import (
+    DEFAULT_DATASET_METADATA_FILENAME,
+    TestingDatasetMetadata,
+    load_testing_dataset_metadata,
+)
 
 RESIDENT_LABEL = "resident"
 ABIOTIC_LABELS = {"abiotic", "water", "vessel", "jingle", "hum"}
@@ -217,6 +221,7 @@ class ModelResult:
 
 
 def get_category_from_path(wav_path: Path, wav_dir: Path) -> str:
+    """Return the category directory containing a WAV file."""
     relative_path = wav_path.relative_to(wav_dir)
     if len(relative_path.parts) != 2:
         return None
@@ -298,7 +303,7 @@ def parse_orcahello_variant(spec: str) -> tuple[str, dict]:
 
     if "=" not in spec:
         raise ValueError(
-            f"invalid OrcaHello variant {spec!r}; "
+            f"invalid variant {spec!r}; "
             "expected NAME=STRATEGY[:TOP_K]"
         )
 
@@ -307,7 +312,7 @@ def parse_orcahello_variant(spec: str) -> tuple[str, dict]:
     settings = settings.strip()
 
     if not name or name == "default":
-        raise ValueError("OrcaHello variant name must not be empty or 'default'")
+        raise ValueError("Variant name must not be empty or 'default'")
 
     parts = settings.split(":")
     strategy = parts[0].strip()
@@ -349,6 +354,78 @@ def parse_orcahello_variant(spec: str) -> tuple[str, dict]:
         }
 
     return name, {"global_prediction": global_config}
+
+def parse_podsai_variant(spec: str) -> tuple[str, Optional[dict]]:
+    """Parse a PODS-AI aggregation and split-threshold variant."""
+    if spec.strip() == "default":
+        return "default", None
+
+    if "=" not in spec:
+        raise ValueError(
+            f"invalid variant {spec!r}; expected NAME=STRATEGY[:TOP_K][,OPTION=VALUE]..."
+        )
+
+    name, settings = spec.split("=", 1)
+    name = name.strip()
+    aggregation, separator, options = settings.strip().partition(",")
+    parts = aggregation.split(":")
+    strategy = parts[0].strip()
+    if not name or name == "default":
+        raise ValueError("Variant name must not be empty or 'default'")
+    if strategy not in {"default", "mean_thresholded", "mean_top_k"}:
+        raise ValueError(
+            f"invalid aggregation strategy {strategy!r}; expected default, "
+            "mean_thresholded or mean_top_k"
+        )
+
+    config: dict[str, Any] = {"aggregation_strategy": strategy}
+    if strategy == "mean_top_k":
+        if len(parts) != 2:
+            raise ValueError("mean_top_k requires a positive top_k value")
+        try:
+            top_k = int(parts[1])
+        except ValueError as exc:
+            raise ValueError(f"invalid top_k value in {spec!r}") from exc
+        if top_k <= 0:
+            raise ValueError("top_k must be a positive integer")
+        config["mean_top_k"] = top_k
+    elif len(parts) != 1:
+        raise ValueError(f"{strategy} does not accept a top_k value")
+
+    option_types = {
+        "segment_threshold": float,
+        "aggregation_threshold": float,
+        "require_n_positive_segments": int,
+        "min_num_positive_calls_threshold": int,
+    }
+    allowed_options = {*option_types, "use_strict_require_n"}
+    for option in options.split(",") if separator else []:
+        if "=" not in option:
+            raise ValueError(f"invalid option {option!r} in {spec!r}")
+        key, value = (part.strip() for part in option.split("=", 1))
+        if key not in allowed_options:
+            raise ValueError(f"unknown PODS-AI variant option {key!r}")
+        if key == "use_strict_require_n":
+            normalized = value.lower()
+            if normalized not in {"true", "false"}:
+                raise ValueError("use_strict_require_n must be true or false")
+            parsed_value = normalized == "true"
+        else:
+            try:
+                parsed_value = option_types[key](value)
+            except ValueError as exc:
+                raise ValueError(f"invalid value for {key!r}: {value!r}") from exc
+            if key == "min_num_positive_calls_threshold" and parsed_value <= 0:
+                raise ValueError("min_num_positive_calls_threshold must be positive")
+            if key in {"segment_threshold", "aggregation_threshold"} and not 0.0 <= parsed_value <= 1.0:
+                raise ValueError(f"{key} must be between 0 and 1")
+            if key == "require_n_positive_segments" and parsed_value < 0:
+                raise ValueError("require_n_positive_segments must be non-negative")
+        if key in config:
+            raise ValueError(f"duplicate PODS-AI variant option {key!r}")
+        config[key] = parsed_value
+
+    return name, config
 
 def resolve_custom_model_path(model_path: str) -> tuple[str, bool]:
     """Validate and normalize a custom model path or Hugging Face ID.
@@ -610,7 +687,10 @@ def print_confusion_matrix(result: ModelResult) -> None:
         print()
 
 
-def print_summary(results: list[ModelResult]) -> None:
+def print_summary(
+    results: list[ModelResult],
+    dataset_metadata: Optional[TestingDatasetMetadata] = None,
+) -> None:
     """
     Print a formatted comparison table for all model results.
 
@@ -629,6 +709,10 @@ def print_summary(results: list[ModelResult]) -> None:
     print()
     print(separator)
     print("Model Comparison Summary")
+    if dataset_metadata is not None:
+        print(f"dataset_version: {dataset_metadata.dataset_version}")
+        if dataset_metadata.git_tag:
+            print(f"dataset_git_tag: {dataset_metadata.git_tag}")
     print(separator)
     print(header)
     print("-" * len(header))
@@ -692,6 +776,15 @@ def main() -> int:
         help="Root directory containing testing WAV files (default: output/testing-wav).",
     )
     parser.add_argument(
+        "--dataset-metadata",
+        default=None,
+        metavar="JSON_PATH",
+        help=(
+            "Optional JSON metadata sidecar containing git_tag. "
+            "The tag must use TestingDataset.vMAJOR.MINOR.PATCH format."
+        ),
+    )
+    parser.add_argument(
         "--models",
         default=DEFAULT_MODELS,
         help=(
@@ -747,6 +840,24 @@ def main() -> int:
             "Use '--orcahello-variant default' to include the default config in the comparison. "
             "Examples: thresholded=mean_thresholded, "
             "top3=mean_top_k:3."
+        ),
+    )
+    parser.add_argument(
+        "--podsai-variant",
+        action="append",
+        default=None,
+        metavar="NAME=STRATEGY[:TOP_K][,OPTION=VALUE]...",
+        help=(
+            "PODS-AI configuration variant to evaluate. "
+            "Can be specified multiple times. "
+            "Use '--podsai-variant default' to include "
+            "the default config in the comparison. "
+            "Append segment_threshold, aggregation_threshold, "
+            "min_num_positive_calls_threshold, require_n_positive_segments, "
+            "and use_strict_require_n options "
+            "after commas. Example: strict=mean_thresholded,"
+            "segment_threshold=0.6,aggregation_threshold=0.5,"
+            "require_n_positive_segments=2,use_strict_require_n=true."
         ),
     )
     parser.add_argument(
@@ -832,6 +943,29 @@ def main() -> int:
             if len(variant_names) != len(set(variant_names)):
                 raise ValueError("OrcaHello variant names must be unique")
 
+        # Handle PODS-AI aggregation configuration variants.
+        podsai_variants = []
+
+        if args.podsai_variant:
+            if "podsai" not in models:
+                raise ValueError(
+                    "--podsai-variant requires podsai in --models"
+                )
+
+            podsai_variants = [
+                parse_podsai_variant(spec)
+                for spec in args.podsai_variant
+            ]
+
+            variant_names = [
+                name for name, _ in podsai_variants
+            ]
+
+            if len(variant_names) != len(set(variant_names)):
+                raise ValueError(
+                    "PODS-AI variant names must be unique"
+        )
+
         seen_models: set[str] = set()
         for display_name, _, _ in parsed_models:
             if display_name in seen_models:
@@ -889,15 +1023,46 @@ def main() -> int:
     if args.max_samples is not None:
         print(f"  (limited to first {args.max_samples} samples)")
     print(f"WAV directory: {wav_dir}")
+    repo_path = Path(__file__).resolve().parent.parent
+    default_wav_dir = (repo_path / "output" / "testing-wav").resolve()
+    uses_default_wav_dir = wav_dir.resolve() == default_wav_dir
+    metadata_path = (
+        Path(args.dataset_metadata)
+        if args.dataset_metadata
+        else repo_path / "output" / "csv" / "testing_60s_samples.metadata.json"
+        if uses_default_wav_dir
+        else wav_dir / DEFAULT_DATASET_METADATA_FILENAME
+    )
+    try:
+        dataset_metadata = load_testing_dataset_metadata(
+            metadata_path=metadata_path,
+            repo_path=repo_path,
+            allow_head_tag=uses_default_wav_dir,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    for warning in dataset_metadata.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+    print(f"dataset_version: {dataset_metadata.dataset_version}")
+    if dataset_metadata.git_tag:
+        print(f"dataset_git_tag: {dataset_metadata.git_tag}")
     print(f"Models to evaluate: {', '.join(models)}")
     print()
 
     results = []
+
     for model_type, inference_model_type, custom_path in model_specs:
 
-        # Expand OrcaHello into multiple configuration variants.
+        # Expand models into multiple configuration variants.
         if model_type == "orcahello":
-            variants = orcahello_variants or [("default", None)]
+            variants = orcahello_variants or [
+                ("default", None)
+            ]
+        elif model_type == "podsai":
+            variants = podsai_variants or [
+                ("default", None)
+            ]
         else:
             variants = [("default", None)]
 
@@ -925,13 +1090,16 @@ def main() -> int:
             if is_onnx_format:
                 inference_model_type = "podsai"
 
-            if is_onnx_format and variant_name != "default":
-                print(
-                    f"Error: --orcahello-variant {variant_name!r} cannot be applied to an "
-                    "ONNX model path; use a non-ONNX --orcahello-model-path or remove the variant.",
-                    file=sys.stderr,
-                )
-                return 1
+                # Aggregation configuration is not supported on the ONNX inference implementation.
+                if variant_config is not None:
+                    print(
+                        f"Error: --{model_type}-variant {variant_name!r} "
+                        "cannot be applied to an ONNX model unless ONNX factory is updated to support variants; "
+                        f"use a non-ONNX --{model_type}-model-path "
+                        "or remove the variant.",
+                        file=sys.stderr,
+                    )
+                    return 1
 
             try:
                 # ONNX inference uses the PODS-AI feature extractor/configuration.
@@ -947,10 +1115,15 @@ def main() -> int:
                     fe = fe or PODSAI_MODEL_ID
                     kwargs['feature_extractor'] = fe
 
-                if inference_model_type == "orcahello" and variant_config is not None:
-                    # These settings currently apply only to the orcahello model.
-                    kwargs["config"] = variant_config
-                    print(f"  Configuration: {variant_config}")
+                # Apply the aggregation configuration for this variant.
+                if variant_config is not None:
+                    if model_type == "orcahello":
+                        kwargs["config"] = variant_config
+
+                    elif model_type == "podsai":
+                        kwargs.update(variant_config)
+
+                    print(f" Configuration: {variant_config}")
 
                 inference_model = get_model_inference(
                     model_type=inference_model_type,
@@ -985,7 +1158,7 @@ def main() -> int:
             results.append(model_result)
         print()
 
-    print_summary(results)
+    print_summary(results, dataset_metadata=dataset_metadata)
     return 0
 
 

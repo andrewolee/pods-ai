@@ -144,7 +144,7 @@ class OrcaHelloSRKWInference(ModelInference):
         """Run inference on a wav file.
 
         Uses the OrcaHello audio preprocessing pipeline (mel spectrograms via
-        torchaudio, no fastai_audio dependency) and the ResNet50-based detector.
+        torchaudio) and the ResNet50-based detector.
 
         Args:
             wav_file_path: Path to the wav file (typically 60 seconds long).

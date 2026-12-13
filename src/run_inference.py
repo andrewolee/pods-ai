@@ -8,17 +8,12 @@ Usage:
     python run_inference.py sample.wav
     python run_inference.py sample.wav --model podsai --model-path /path/to/podsai-model
     python run_inference.py sample.wav --model-path podsai.onnx
-    python run_inference.py sample.wav --model fastai --model-path ../model
     python run_inference.py --node-name rpi_sunset_bay --end-timestamp-str 2025_01_15_12_30_00_PST
 
 ONNX inference requires the optional dependencies in requirements-onnx.txt.
 """
 
 import argparse
-import math
-import random
-import shutil
-import statistics
 import sys
 import time
 from collections import Counter
@@ -28,22 +23,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
-import ffmpeg
 from audio_utils import (
     format_utc_iso_z,
     download_audio_from_start_utc,
     PACIFIC_TZ,
     parse_timestamp_pacific,
 )
-UTC_TZ = timezone.utc
 from model_inference import get_model_inference
+from model_revisions import LATEST_PODSAI_MODEL_REVISION, PODSAI_WAV2VEC2_MODEL_REVISION
 
 PODSAI_MODEL_ID = "davethaler/whale-call-detector"
-# renovate: datasource=git-refs depName=https://huggingface.co/davethaler/whale-call-detector versioning=git.
-from model_revisions import LATEST_PODSAI_MODEL_REVISION, PODSAI_WAV2VEC2_MODEL_REVISION
 
 # Preserve the existing exported constant name for compatibility.
 PODSAI_MODEL_REVISION = LATEST_PODSAI_MODEL_REVISION
+UTC_TZ = timezone.utc
 PROPOSED_DESCRIPTION_EXTRA_CLASSES = {"vessel", "human", "jingle", "bird", "hum"}
 NEGATIVE_LABELS = {"abiotic", "other", "water", "vessel", "jingle", "human", "bird", "hum"}
 
@@ -136,6 +129,14 @@ def prediction_to_label(prediction: Any, id2label: Optional[dict[int, str]]) -> 
     return str(prediction)
 
 
+def get_effective_local_threshold(model: Any) -> float | None:
+    """Use the configured segment threshold, falling back to the model threshold."""
+    threshold = getattr(model, "segment_threshold", None)
+    if threshold is None:
+        threshold = getattr(model, "threshold", None)
+    return threshold
+
+
 def calculate_positive_segments(
     local_predictions: list[Any],
     local_confidences: list[Any],
@@ -186,22 +187,29 @@ def run_inference(wav_path: str, model_type: str = "podsai",
                   model_variant: str = "ast",
                   inference_model: Optional[Any] = None,
                   start_time_utc: Optional[datetime] = None,
-                  feature_extractor: Optional[str] = None) -> dict:
+                  feature_extractor: Optional[str] = None,
+                  segment_threshold: Optional[float] = None,
+                  aggregation_threshold: Optional[float] = None,
+                  require_n_positive_segments: Optional[int] = None,
+                  use_strict_require_n: Optional[bool] = None) -> dict:
     """
     Run inference on a wav file and return per-class probabilities.
 
     Args:
         wav_path: Path to the wav file.
-        model_type: Type of model to use ('podsai', 'fastai', or 'orcahello').
+        model_type: Type of model to use ('podsai' or 'orcahello').
         model_path: Path to the model directory or HuggingFace Hub model ID.
-                    Required for podsai. Defaults to './model' for fastai,
-                    'orcasound/orcahello-srkw-detector-v1' for orcahello,
+                    Defaults to 'orcasound/orcahello-srkw-detector-v1' for orcahello
                     and PODSAI_MODEL_ID for podsai.
         model_revision: Git commit hash to pin the HuggingFace Hub model revision.
                         Only used when model_path is a Hub model ID (not a local path).
                         Defaults to LATEST_PODSAI_MODEL_REVISION when model_path is the default
                         PODS-AI Hub model.
         feature_extractor: Feature extractor/config path or Hub ID when model_path is an ONNX file.
+        segment_threshold: Optional segment-level PODS-AI threshold.
+        aggregation_threshold: Optional clip-level PODS-AI threshold.
+        require_n_positive_segments: Optional per-class positive-segment count gate.
+        use_strict_require_n: Require consecutive qualifying segments when True.
         model_variant: PODS-AI model variant to use when model_type is "podsai"
                        and the default PODS-AI Hub model/revision is being used
                        (model_path and model_revision are not explicitly set).
@@ -230,41 +238,32 @@ def run_inference(wav_path: str, model_type: str = "podsai",
     positive_segments_count = 0
     positive_segments: list[dict[str, Any]] = []
     global_prediction_labels: list[str] = []
-
-    if model_type == "fastai":
-        if model_path is None:
-            model_path = "./model"
-        model = (
-            inference_model
-            if inference_model is not None
-            else get_model_inference(model_type="fastai", model_path=model_path)
+    inference_options = {
+        "segment_threshold": segment_threshold,
+        "aggregation_threshold": aggregation_threshold,
+        "require_n_positive_segments": require_n_positive_segments,
+        "use_strict_require_n": use_strict_require_n,
+    }
+    supplied_options = {
+        key: value for key, value in inference_options.items()
+        if value is not None
+    }
+    if supplied_options and model_type != "podsai":
+        raise ValueError("Split thresholds and require-N options apply only to PODS-AI.")
+    if supplied_options and inference_model is not None:
+        raise ValueError(
+            "Configure split thresholds and require-N options when creating inference_model."
+        )
+    if (
+        supplied_options
+        and isinstance(model_path, str)
+        and model_path.lower().endswith(".onnx")
+    ):
+        raise ValueError(
+            "Split thresholds and require-N options are not currently supported with ONNX models."
         )
 
-        start_time = time.perf_counter()
-        result = model.predict(wav_path)
-        predict_time = time.perf_counter() - start_time
-        local_predictions = result.get("local_predictions", [])
-        local_confidences = result.get("local_confidences", [])
-        hop_duration = float(result.get("hop_duration", 1.0))
-        segment_duration = float(result.get("segment_duration", 3.0))
-        # local_confidences that exceed the threshold (resident windows).
-        resident_prob = float(result.get("global_confidence", 0.0))
-        other_prob = round(1.0 - resident_prob, 4)
-
-        probabilities: dict[str, float] = {
-            "other": other_prob,
-            "resident": round(resident_prob, 4),
-        }
-        local_prediction_labels = [
-            "resident" if int(local_prediction) == 1 else "other"
-            for local_prediction in result.get("local_predictions", [])
-        ]
-        global_prediction = result.get("global_prediction", 0)
-        global_prediction_label = "resident" if global_prediction else "other"
-        global_prediction_labels = [global_prediction_label] if global_prediction_label == "resident" else []
-        global_confidence = resident_prob
-
-    elif model_type == "orcahello":
+    if model_type == "orcahello":
         if model_path is None:
             model_path = "orcasound/orcahello-srkw-detector-v1"
         model = (
@@ -331,12 +330,14 @@ def run_inference(wav_path: str, model_type: str = "podsai",
                 model_path=model_path,
                 feature_extractor=effective_feature_extractor,
                 model_revision=effective_revision,
+                **supplied_options,
             )
         else:
             model = get_model_inference(
                 model_type="podsai",
                 model_path=model_path,
                 model_revision=model_revision,
+                **supplied_options,
             )
 
         start_time = time.perf_counter()
@@ -368,19 +369,20 @@ def run_inference(wav_path: str, model_type: str = "podsai",
                 else []
             )
         global_confidence = float(result.get("global_confidence", 0.0))
+        local_threshold = get_effective_local_threshold(model)
         positive_segments_count, positive_segments = calculate_positive_segments(
             local_predictions=local_predictions,
             local_confidences=local_confidences,
             hop_duration=hop_duration,
             segment_duration=segment_duration,
             id2label=id2label,
-            threshold=getattr(model, "threshold", None),
+            threshold=local_threshold,
             start_time_utc=start_time_utc,
         )
 
     else:
         raise ValueError(
-            f"Unknown model type: {model_type!r}. Use 'podsai', 'fastai', or 'orcahello'."
+            f"Unknown model type: {model_type!r}. Use 'podsai' or 'orcahello'."
         )
 
     return {
@@ -438,7 +440,7 @@ def print_results(results: dict, model_type: str) -> None:
                 start_seconds = idx * hop_duration
                 print(f"  +{start_seconds:.1f}s: {pred_label} (whale confidence: {conf:.3f})")
         else:
-            # FastAI and OrcaHello use binary predictions (0=other, 1=resident).
+            # OrcaHello uses binary predictions (0=other, 1=resident).
             for idx, (pred, conf) in enumerate(zip(local_predictions, local_confidences)):
                 start_seconds = idx * hop_duration
                 pred_label = "resident" if int(pred) == 1 else "other"
@@ -503,10 +505,10 @@ def main() -> int:
     parser.add_argument(
         "--model",
         default="podsai",
+        choices=("podsai", "orcahello"),
         help=(
             "Model type to use (default: podsai). "
             "podsai: 9-class model (water, resident, transient, humpback, vessel, jingle, human, bird, hum). "
-            "fastai: 2-class model (other, resident). "
             "orcahello: 2-class SRKW detector (other, resident) using the OrcaHello ResNet50 model."
         ),
     )
@@ -524,7 +526,6 @@ def main() -> int:
         default=None,
         help=(
             "Path to model directory, HuggingFace Hub model ID, or PODS-AI ONNX file. "
-            "Defaults to ./model for --model fastai. "
             "Defaults to orcasound/orcahello-srkw-detector-v1 for --model orcahello. "
             f"Defaults to {PODSAI_MODEL_ID!r} for --model podsai."
         ),
@@ -544,6 +545,35 @@ def main() -> int:
         default=None,
         metavar="PATH_OR_HF_ID",
         help="Feature extractor/config to use when --model-path is an ONNX file.",
+    )
+    parser.add_argument(
+        "--segment-threshold",
+        dest="segment_threshold",
+        type=float,
+        default=None,
+        help="PODS-AI segment-level qualification threshold.",
+    )
+    parser.add_argument(
+        "--aggregation-threshold",
+        dest="aggregation_threshold",
+        type=float,
+        default=None,
+        help="PODS-AI clip-level qualification threshold.",
+    )
+    parser.add_argument(
+        "--require-n-positive-segments",
+        type=int,
+        default=None,
+        help="Require this many qualifying PODS-AI segments per class.",
+    )
+    parser.add_argument(
+        "--use-strict-require-n",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Require qualifying segments to be consecutive; use "
+            "--no-use-strict-require-n to count segments anywhere in the clip."
+        ),
     )
 
     args = parser.parse_args()
@@ -622,6 +652,10 @@ def main() -> int:
                 model_variant=args.type,
                 start_time_utc=start_time_utc,
                 feature_extractor=args.feature_extractor,
+                segment_threshold=args.segment_threshold,
+                aggregation_threshold=args.aggregation_threshold,
+                require_n_positive_segments=args.require_n_positive_segments,
+                use_strict_require_n=args.use_strict_require_n,
             )
         except ValueError as e:
             print(f"Error: {e}", file=sys.stderr)

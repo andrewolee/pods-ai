@@ -3,6 +3,7 @@ model_id: "davethaler/whale-call-detector"
 model_hf_repo_id: "davethaler/whale-call-detector"
 hls_stream_type: "LiveHLS"
 hls_hydrophone_id: "rpi_orcasound_lab"
+hls_hydrophone_name: "Orcasound Lab"
 hls_live_delay_buffer: 60
 inference_segment_size: 60
 upload_to_azure: false

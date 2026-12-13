@@ -12,7 +12,7 @@ These files can be updated manually by editing rows directly, or via scripts (fo
 The columns are as follows:
 
 * Category: The model category (e.g., resident, transient, humpback, etc.) according to a trained human moderator.
-* NodeName: The unique name of the hydrophone (e.g., rpi_andrews_bay)
+* NodeName: The unique node name (e.g., rpi_andrews_bay)
 * StartTimestamp: For `training_3s_samples.csv` and `testing_60s_samples.csv`, the corrected start time of the audio sample in the node's time zone, in the form YYYY_MM_DD_HH_MM_SS_TZ (e.g., 2026_07_09_07_13_36_PST). Orcasite URIs in these manifests are 2 seconds earlier than the corrected timestamp. The DCLDE manifest retains its source timestamps and URI semantics.
 * URI: A URI where a human can listen to the audio.  The URI must contain a variation of the non-"rpi_" portion of the NodeName, either with underscores ("andrews_bay") or hyphens ("andrews-bay") somewhere in the URI path.
 * Description: Comments provided by a trained human moderator.
@@ -22,4 +22,12 @@ The columns are as follows:
 
 The first three fields identify the audio window; scripts also use URI, Description, and Notes
 for validation, matching, and processing decisions.
+
+Dataset version metadata can be placed in the JSON sidecar at
+`output/csv/testing_60s_samples.metadata.json`. A sidecar contains a single
+`git_tag` in `TestingDataset.vMAJOR.MINOR.PATCH` form, from which the evaluator
+derives `dataset_version` as `vMAJOR.MINOR.PATCH`, where MAJOR, MINOR, and PATCH
+are as defined by [Semantic Versioning 2.0](https://semver.org/). The PODS-AI
+training dataset does not use a dataset version. See
+[compare-models.md](compare-models.md) for details.
 

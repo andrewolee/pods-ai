@@ -17,7 +17,7 @@ Tests cover:
 import sys
 from pathlib import Path
 from unittest.mock import patch
-from model_revisions import LATEST_PODSAI_MODEL_REVISION, PREVIOUS_PODSAI_MODEL_REVISION, PODSAI_WAV2VEC2_MODEL_REVISION
+from model_revisions import LATEST_PODSAI_MODEL_REVISION, PREVIOUS_PODSAI_MODEL_REVISION
 
 import pytest
 
@@ -540,7 +540,7 @@ class TestEvaluateModel:
         return wav_dir
 
     def test_correct_resident_prediction_counted(self, tmp_path):
-        """A resident sample predicted as "resident" (fastai) counts as correct."""
+        """A resident sample predicted as "resident" counts as correct."""
         from compare_models import evaluate_model
 
         wav_dir = tmp_path / "testing-wav"
@@ -670,7 +670,7 @@ class TestEvaluateModel:
 
         mock_result = {"global_prediction_label": "other", "global_confidence": 0.1, "predict_time": 1.0}
         with patch("compare_models.run_inference", return_value=mock_result):
-            result = evaluate_model("fastai", "./model", wav_files, wav_dir)
+            result = evaluate_model("podsai", "./model", wav_files, wav_dir)
 
         assert result.total == 2
 
@@ -1362,6 +1362,7 @@ class TestMainCLI:
 
     # Test that if the user doesn't specify any variants, the original behavior is preserved
     def test_orcahello_aggregation_defaults(self, tmp_path):
+        """Use the default OrcaHello aggregation when no variants are configured."""
         from compare_models import ModelResult, main
 
         wav_dir = tmp_path / "testing-wav"
@@ -1397,6 +1398,339 @@ class TestMainCLI:
             model_revision=None,
         )
 
+    @pytest.mark.parametrize(
+        ("variant", "expected_name", "expected_config"),
+        [
+            (
+                None,
+                "default",
+                {},
+            ),
+            (
+                "default",
+                "default",
+                {},
+            ),
+            (
+                "thresholded=mean_thresholded",
+                "thresholded",
+                {
+                    "aggregation_strategy": "mean_thresholded",
+                },
+            ),
+            (
+                "test=default,segment_threshold=0.5,aggregation_threshold=0.5",
+                "test",
+                {
+                    "aggregation_strategy": "default",
+                    "segment_threshold": 0.5,
+                    "aggregation_threshold": 0.5,
+                },
+            ),
+            (
+                "top3=mean_top_k:3",
+                "top3",
+                {
+                    "aggregation_strategy": "mean_top_k",
+                    "mean_top_k": 3,
+                },
+            ),
+            (
+                "strict2=default,segment_threshold=0.6,aggregation_threshold=0.5,require_n_positive_segments=2,use_strict_require_n=false",
+                "strict2",
+                {
+                    "aggregation_strategy": "default",
+                    "segment_threshold": 0.6,
+                    "aggregation_threshold": 0.5,
+                    "require_n_positive_segments": 2,
+                    "use_strict_require_n": False,
+                },
+            ),
+        ],
+    )
+    def test_podsai_variant_config(
+        self, tmp_path, variant, expected_name, expected_config
+    ):
+        """main() passes aggregation settings to the PODS-AI loader."""
+        from compare_models import ModelResult, main
+
+        wav_dir = tmp_path / "testing-wav"
+        _make_wav(wav_dir, "resident")
+
+        test_args = [
+            "compare_models.py",
+            "--wav-dir", str(wav_dir),
+            "--models", "podsai",
+            "--podsai-model-path", "example/model",
+            "--max-samples", "1",
+        ]
+
+        if variant is not None:
+            test_args.extend(["--podsai-variant", variant])
+
+        model = type(
+            "Model",
+            (),
+            {"predict": lambda self, _: {}},
+        )()
+
+        with patch.object(sys, "argv", test_args), \
+            patch(
+                "compare_models.get_model_inference",
+                return_value=model,
+            ) as load_model, \
+            patch(
+                "compare_models.evaluate_model",
+                return_value=ModelResult("podsai"),
+            ) as evaluate:
+
+            assert main() == 0
+
+        expected_loader_args = {
+            "model_type": "podsai",
+            "model_path": "example/model",
+            "model_revision": LATEST_PODSAI_MODEL_REVISION,
+        }
+
+        expected_loader_args.update(expected_config)
+
+        load_model.assert_called_once_with(
+            **expected_loader_args
+        )
+
+        assert evaluate.call_args.kwargs[
+            "model_variant"
+        ] == expected_name
+
+        assert evaluate.call_args.kwargs[
+            "inference_model"
+        ] is model
+
+    def test_podsai_multiple_variants(self, tmp_path):
+        """Each PODS-AI variant uses its own configuration."""
+        from compare_models import ModelResult, main
+        from unittest.mock import call
+
+        wav_dir = tmp_path / "testing-wav"
+        _make_wav(wav_dir, "resident")
+
+        test_args = [
+            "compare_models.py",
+            "--wav-dir", str(wav_dir),
+            "--models", "podsai",
+            "--podsai-model-path", "example/model",
+            "--podsai-variant", "default",
+            "--podsai-variant", "thresholded=mean_thresholded",
+            "--podsai-variant", "top3=mean_top_k:3",
+            "--podsai-variant", "strict2=default,segment_threshold=0.6,aggregation_threshold=0.5,min_num_positive_calls_threshold=3,require_n_positive_segments=2,use_strict_require_n=false",
+            "--max-samples", "1",
+        ]
+
+        models = [
+            type("Model", (), {"predict": lambda self, _: {}})()
+            for _ in range(4)
+        ]
+
+        with patch.object(sys, "argv", test_args), \
+            patch(
+                "compare_models.get_model_inference",
+                side_effect=models,
+            ) as load_model, \
+            patch(
+                "compare_models.evaluate_model",
+                side_effect=[
+                    ModelResult("podsai") for _ in range(4)
+                ],
+            ) as evaluate:
+
+            assert main() == 0
+
+        expected_common_args = {
+            "model_type": "podsai",
+            "model_path": "example/model",
+            "model_revision": LATEST_PODSAI_MODEL_REVISION,
+        }
+
+        assert load_model.call_args_list == [
+            call(**expected_common_args),
+            call(
+                **expected_common_args,
+                aggregation_strategy="mean_thresholded",
+            ),
+            call(
+                **expected_common_args,
+                aggregation_strategy="mean_top_k",
+                mean_top_k=3,
+            ),
+            call(
+                **expected_common_args,
+                aggregation_strategy="default",
+                segment_threshold=0.6,
+                aggregation_threshold=0.5,
+                min_num_positive_calls_threshold=3,
+                require_n_positive_segments=2,
+                use_strict_require_n=False,
+            ),
+        ]
+
+        assert evaluate.call_count == 4
+
+        assert [
+            c.kwargs["model_variant"]
+            for c in evaluate.call_args_list
+        ] == ["default", "thresholded", "top3", "strict2"]
+
+        for evaluation, model in zip(
+            evaluate.call_args_list, models
+        ):
+            assert evaluation.kwargs["inference_model"] is model
+
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            (
+                "default",
+                ("default", None),
+            ),
+            (
+                "events3=default,min_num_positive_calls_threshold=3",
+                (
+                    "events3",
+                    {"aggregation_strategy": "default", "min_num_positive_calls_threshold": 3},
+                ),
+            ),
+            (
+                "thresholded=mean_thresholded",
+                (
+                    "thresholded",
+                    {"aggregation_strategy": "mean_thresholded"},
+                ),
+            ),
+            (
+                "top3=mean_top_k:3",
+                (
+                    "top3",
+                    {
+                        "aggregation_strategy": "mean_top_k",
+                        "mean_top_k": 3,
+                    },
+                ),
+            ),
+            (
+                "strict2=mean_thresholded,segment_threshold=0.6,aggregation_threshold=0.5,require_n_positive_segments=2,use_strict_require_n=true",
+                (
+                    "strict2",
+                    {
+                        "aggregation_strategy": "mean_thresholded",
+                        "segment_threshold": 0.6,
+                        "aggregation_threshold": 0.5,
+                        "require_n_positive_segments": 2,
+                        "use_strict_require_n": True,
+                    },
+                ),
+            ),
+        ],
+    )
+    def test_parse_podsai_variant(self, spec, expected):
+        """PODS-AI variants return flat configuration dictionaries."""
+        from compare_models import parse_podsai_variant
+
+        assert parse_podsai_variant(spec) == expected
+
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            "",
+            "invalid",
+            "=mean_thresholded",
+            "default=mean_thresholded",
+            "top3=mean_top_k",
+            "top3=mean_thresholded:3",
+            "top3=invalid_strategy:3",
+            "top0=mean_top_k:0",
+            "top_negative=mean_top_k:-1",
+            "top_float=mean_top_k:2.5",
+            "top_invalid=mean_top_k:abc",
+            "strict=default,use_strict_require_n=maybe",
+            "count=default,require_n_positive_segments=-1",
+            "events=default,min_num_positive_calls_threshold=0",
+            "events=default,min_num_positive_calls_threshold=-1",
+            "events=default,min_num_positive_calls_threshold=2.5",
+            "events=default,min_num_positive_calls_threshold=true",
+            "events=default,min_num_positive_calls_threshold=",
+            "events=default,min_num_positive_calls_threshold=2,min_num_positive_calls_threshold=3",
+            "threshold=default,aggregation_threshold=1.1",
+            "old=default,pred_local_threshold=0.6",
+            "old=default,pred_global_threshold=0.5",
+            "duplicate=default,segment_threshold=0.5,segment_threshold=0.6",
+            "empty=default,segment_threshold=",
+            "empty=default,require_n_positive_segments=",
+            "empty=default,use_strict_require_n=",
+            "trailing=default,",
+            "missing=default,segment_threshold",
+            "unknown=default,unknown=1",
+            "old_syntax=default:segment_threshold=0.5",
+        ],
+    )
+    def test_podsai_variant_invalid(self, variant):
+        """Invalid PODS-AI variants are rejected."""
+        from compare_models import parse_podsai_variant
+
+        with pytest.raises(ValueError):
+            parse_podsai_variant(variant)
+
+    @pytest.mark.parametrize(
+        ("extra_args", "expected_error"),
+        [
+            (
+                [
+                    "--models", "orcahello",
+                    "--podsai-variant", "top3=mean_top_k:3",
+                ],
+                "--podsai-variant requires podsai in --models",
+            ),
+            (
+                [
+                    "--models", "podsai",
+                    "--podsai-variant", "top=mean_top_k:2",
+                    "--podsai-variant", "top=mean_top_k:3",
+                ],
+                "PODS-AI variant names must be unique",
+            ),
+            (
+                [
+                    "--models", "podsai",
+                    "--podsai-variant", "default",
+                    "--podsai-variant", "default",
+                ],
+                "PODS-AI variant names must be unique",
+            ),
+        ],
+    )
+    def test_podsai_invalid_cli_config(
+        self, tmp_path, capsys, extra_args, expected_error
+    ):
+        """Invalid CLI configurations fail before model loading."""
+        from compare_models import main
+
+        wav_dir = tmp_path / "testing-wav"
+        _make_wav(wav_dir, "resident")
+
+        test_args = [
+            "compare_models.py",
+            "--wav-dir", str(wav_dir),
+            *extra_args,
+        ]
+
+        with patch.object(sys, "argv", test_args), \
+            patch(
+                "compare_models.get_model_inference"
+            ) as load_model:
+
+            assert main() == 1
+
+        load_model.assert_not_called()
+        assert expected_error in capsys.readouterr().err
 
 # ---------------------------------------------------------------------------
 # Tests for ModelResult confusion_matrix tracking
@@ -1476,6 +1810,7 @@ class TestConfusionMatrix:
         wav_files += _make_wav(wav_dir, "humpback", "rpi_sunset_bay", "2023_08_20_00_00_00_PST")
 
         def fake_infer(wav_path, model_type, model_path, model_revision=None, inference_model=None):
+            """Return a prediction tailored to the sample path."""
             if "humpback" in str(wav_path):
                 return {"global_prediction_label": "water", "global_confidence": 0.7, "predict_time": 1.0}
             return {"global_prediction_label": "resident", "global_confidence": 0.9, "predict_time": 1.0}
@@ -1628,3 +1963,244 @@ class TestConfusionMatrix:
 
         assert "Confusion Matrix for orcahello" in captured
         assert "resident" in captured
+
+
+def test_main_logs_dataset_version_and_tag(tmp_path, capsys):
+    """The CLI reports the normalized dataset version and matching tag."""
+    from compare_models import ModelResult, main
+
+    wav_dir = tmp_path / "testing-wav"
+    _make_wav(wav_dir, "resident")
+    metadata_path = tmp_path / "dataset.metadata.json"
+    metadata_path.write_text(
+        '{"git_tag":"TestingDataset.v4.5.6"}',
+        encoding="utf-8",
+    )
+    args = [
+        "compare_models.py", "--wav-dir", str(wav_dir), "--models", "podsai",
+        "--dataset-metadata", str(metadata_path), "--max-samples", "1",
+    ]
+
+    with patch.object(sys, "argv", args), \
+        patch("compare_models.get_model_inference", return_value=object()), \
+        patch("compare_models.evaluate_model", return_value=ModelResult("podsai")):
+        assert main() == 0
+
+    output = capsys.readouterr().out
+    assert output.count("dataset_version: v4.5.6") == 2
+    assert output.count("dataset_git_tag: TestingDataset.v4.5.6") == 2
+
+
+def test_main_rejects_sidecar_with_extra_field_before_loading_model(tmp_path, capsys):
+    """The compare CLI accepts only the dataset tag in its sidecar."""
+    from compare_models import main
+
+    wav_dir = tmp_path / "testing-wav"
+    _make_wav(wav_dir, "resident")
+    metadata_path = tmp_path / "dataset.metadata.json"
+    metadata_path.write_text(
+        '{"git_tag":"TestingDataset.v4.5.6","unexpected":true}',
+        encoding="utf-8",
+    )
+    args = [
+        "compare_models.py",
+        "--wav-dir",
+        str(wav_dir),
+        "--models",
+        "podsai",
+        "--dataset-metadata",
+        str(metadata_path),
+        "--max-samples",
+        "1",
+    ]
+
+    with (
+        patch.object(sys, "argv", args),
+        patch("compare_models.get_model_inference") as load_model,
+    ):
+        assert main() == 1
+
+    load_model.assert_not_called()
+    assert "unsupported dataset metadata field" in capsys.readouterr().err
+
+
+def test_main_legacy_dataset_reports_unversioned_without_failing(tmp_path, capsys):
+    """Keep legacy datasets without metadata usable by the compare CLI."""
+    from compare_models import ModelResult, main
+
+    wav_dir = tmp_path / "testing-wav"
+    _make_wav(wav_dir, "resident")
+    args = ["compare_models.py", "--wav-dir", str(wav_dir), "--models", "podsai"]
+
+    with patch.object(sys, "argv", args), \
+        patch("compare_models.get_model_inference", return_value=object()), \
+        patch("compare_models.evaluate_model", return_value=ModelResult("podsai")):
+        assert main() == 0
+
+    output = capsys.readouterr().out
+    assert output.count("dataset_version: unversioned") == 2
+
+
+def test_custom_wav_dir_loads_default_metadata_sidecar(tmp_path, capsys):
+    """Use the standard metadata filename for custom WAV directories."""
+    from compare_models import ModelResult, main
+
+    wav_dir = tmp_path / "custom-testing-wav"
+    _make_wav(wav_dir, "resident")
+    (wav_dir / "dataset.metadata.json").write_text(
+        '{"git_tag":"TestingDataset.v6.7.8"}',
+        encoding="utf-8",
+    )
+    args = ["compare_models.py", "--wav-dir", str(wav_dir), "--models", "podsai"]
+
+    with (
+        patch.object(sys, "argv", args),
+        patch("compare_models.get_model_inference", return_value=object()),
+        patch("compare_models.evaluate_model", return_value=ModelResult("podsai")),
+    ):
+        assert main() == 0
+
+    output = capsys.readouterr().out
+    assert output.count("dataset_version: v6.7.8") == 2
+    assert output.count("dataset_git_tag: TestingDataset.v6.7.8") == 2
+
+
+def test_custom_wav_dir_does_not_inherit_repository_head_tag(tmp_path, capsys):
+    """A custom dataset stays unversioned without probing the repository HEAD."""
+    from compare_models import ModelResult, main
+
+    wav_dir = tmp_path / "custom-testing-wav"
+    _make_wav(wav_dir, "resident")
+    args = ["compare_models.py", "--wav-dir", str(wav_dir), "--models", "podsai"]
+
+    with patch.object(sys, "argv", args), \
+        patch("compare_models.get_model_inference", return_value=object()), \
+        patch("compare_models.evaluate_model", return_value=ModelResult("podsai")), \
+        patch("testing_dataset.subprocess.run") as git_run:
+        assert main() == 0
+
+    git_run.assert_not_called()
+    output = capsys.readouterr().out
+    assert output.count("dataset_version: unversioned") == 2
+
+
+def test_external_default_wav_dir_does_not_inherit_repository_head_tag(
+    tmp_path, monkeypatch, capsys
+):
+    """An external output/testing-wav directory must not use the repo's HEAD tag."""
+    from compare_models import ModelResult, main
+
+    wav_dir = tmp_path / "output" / "testing-wav"
+    _make_wav(wav_dir, "resident")
+    monkeypatch.chdir(tmp_path)
+    args = ["compare_models.py", "--models", "podsai", "--max-samples", "1"]
+
+    with (
+        patch.object(sys, "argv", args),
+        patch("compare_models.get_model_inference", return_value=object()),
+        patch("compare_models.evaluate_model", return_value=ModelResult("podsai")),
+        patch("testing_dataset.subprocess.run") as git_run,
+    ):
+        assert main() == 0
+
+    git_run.assert_not_called()
+    output = capsys.readouterr().out
+    assert output.count("dataset_version: unversioned") == 2
+
+
+def test_external_cwd_loads_default_metadata_from_repo(
+    tmp_path, monkeypatch, capsys
+):
+    """Default dataset files are resolved relative to the source repository."""
+    import compare_models
+    from compare_models import ModelResult, main
+
+    repo_path = tmp_path / "source-repo"
+    wav_dir = repo_path / "output" / "testing-wav"
+    _make_wav(wav_dir, "resident")
+    repo_csv_dir = repo_path / "output" / "csv"
+    repo_csv_dir.mkdir(parents=True)
+    (repo_csv_dir / "testing_60s_samples.metadata.json").write_text(
+        '{"git_tag":"TestingDataset.v3.2.1"}',
+        encoding="utf-8",
+    )
+    cwd_csv_dir = tmp_path / "output" / "csv"
+    cwd_csv_dir.mkdir(parents=True)
+    (cwd_csv_dir / "testing_60s_samples.metadata.json").write_text(
+        '{"git_tag":"TestingDataset.v9.9.9"}',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        compare_models, "__file__", str(repo_path / "src" / "compare_models.py")
+    )
+    monkeypatch.chdir(tmp_path)
+    args = [
+        "compare_models.py",
+        "--wav-dir",
+        str(wav_dir),
+        "--models",
+        "podsai",
+        "--max-samples",
+        "1",
+    ]
+
+    with (
+        patch.object(sys, "argv", args),
+        patch("compare_models.get_model_inference", return_value=object()),
+        patch("compare_models.evaluate_model", return_value=ModelResult("podsai")),
+    ):
+        assert main() == 0
+
+    output = capsys.readouterr().out
+    assert output.count("dataset_version: v3.2.1") == 2
+    assert output.count("dataset_git_tag: TestingDataset.v3.2.1") == 2
+
+
+def test_explicit_relative_metadata_paths_remain_cwd_relative(
+    tmp_path, monkeypatch, capsys
+):
+    """Resolve explicitly supplied relative metadata paths from the working directory."""
+    import compare_models
+    from compare_models import ModelResult, main
+
+    repo_path = tmp_path / "source-repo"
+    wav_dir = repo_path / "output" / "testing-wav"
+    _make_wav(wav_dir, "resident")
+    repo_csv_dir = repo_path / "output" / "csv"
+    repo_csv_dir.mkdir(parents=True)
+    (repo_csv_dir / "testing_60s_samples.metadata.json").write_text(
+        '{"git_tag":"TestingDataset.v8.8.8"}',
+        encoding="utf-8",
+    )
+
+    (tmp_path / "explicit-metadata.json").write_text(
+        '{"git_tag":"TestingDataset.v5.6.7"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        compare_models, "__file__", str(repo_path / "src" / "compare_models.py")
+    )
+    monkeypatch.chdir(tmp_path)
+    args = [
+        "compare_models.py",
+        "--wav-dir",
+        str(wav_dir),
+        "--dataset-metadata",
+        "explicit-metadata.json",
+        "--models",
+        "podsai",
+        "--max-samples",
+        "1",
+    ]
+
+    with (
+        patch.object(sys, "argv", args),
+        patch("compare_models.get_model_inference", return_value=object()),
+        patch("compare_models.evaluate_model", return_value=ModelResult("podsai")),
+    ):
+        assert main() == 0
+
+    output = capsys.readouterr().out
+    assert output.count("dataset_version: v5.6.7") == 2
+    assert output.count("dataset_git_tag: TestingDataset.v5.6.7") == 2

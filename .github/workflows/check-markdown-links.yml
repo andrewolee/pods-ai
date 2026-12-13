@@ -1,0 +1,59 @@
+# Copyright (c) PODS-AI contributors
+# SPDX-License-Identifier: MIT
+#
+# Checks Markdown files for broken links. Pull requests only check the
+# Markdown files they change, so existing link rot elsewhere does not block
+# unrelated work. Pushes to main, the weekly run and manual runs check every
+# Markdown file so links that go stale over time still get caught.
+---
+name: Check Markdown links
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '**.md'
+      - .github/mlc_config.json
+      - .github/workflows/check-markdown-links.yml
+
+  pull_request:
+    paths:
+      - '**.md'
+      - .github/mlc_config.json
+      - .github/workflows/check-markdown-links.yml
+
+  # Permit manual runs of the workflow.
+  workflow_dispatch:
+
+  schedule:
+    # Run weekly on Sundays at midnight UTC.
+    - cron: "0 0 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  check-links:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # The action picks changed files with --diff-filter=AM, which skips
+      # renames. With rename detection off, a moved file shows as added.
+      - name: Report renamed Markdown files as added
+        run: git config diff.renames false
+
+      - name: Check Markdown links
+        uses: tcort/github-action-markdown-link-check@e047c5b37f24ab722bbef1a27b6fab7f96bc4068  # v1.1.3
+        with:
+          config-file: '.github/mlc_config.json'
+          check-modified-files-only: ${{ github.event_name == 'pull_request' && 'yes' || 'no' }}
+          base-branch: ${{ github.event.pull_request.base.ref || 'main' }}

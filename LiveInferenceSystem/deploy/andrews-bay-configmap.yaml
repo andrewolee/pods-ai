@@ -12,5 +12,6 @@ data:
     hls_live_delay_buffer: 60
     inference_segment_size: 60
     hls_hydrophone_id: "rpi_andrews_bay"
+    hls_hydrophone_name: "Andrews Bay"
     upload_to_azure: true
     delete_local_wavs: true

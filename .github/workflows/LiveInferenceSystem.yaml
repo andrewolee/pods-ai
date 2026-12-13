@@ -40,6 +40,7 @@ jobs:
               - src/audio_utils.py
               - src/orca_hls.py
               - external/orca-hls-utils
+              - external/orcahello
               - src/LiveInferenceOrchestrator.py
               - src/model_inference.py
               - src/model_revisions.py
@@ -88,6 +89,6 @@ jobs:
             pods-ai-inference:ci \
             --max_live_iterations 2 2>&1 | tee output.log
           grep -q "\[iter 1\]" output.log
-          grep -q "No HLS folders" output.log || \
-          grep -q "Failed to load M3U8" output.log || \
+          grep -q "Found 0 HLS folders" output.log || \
+          grep -q "LiveHLS poll: got 0 clips" output.log || \
           grep -q "Inference: prediction=" output.log

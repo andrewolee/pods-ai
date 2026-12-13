@@ -80,19 +80,7 @@ pip install -r requirements-onnx.txt
 
 On some platforms you may prefer an optimized ONNXRuntime provider (OpenVINO, DirectML, TensorRT). See the ONNX Runtime docs for platform-specific wheels.
 
-5. Patch fastai_audio
-
-Linux:
-```bash
-patch_fastai_audio.sh
-```
-
-Windows:
-```cmd
-patch_fastai_audio.bat
-```
-
-6. Run unit tests with `python -m pytest tests/ -v -s`
+5. Run unit tests with `python -m pytest tests/ -v -s`
 
 If anything fails, compare what the [run_tests.yml](.github/workflows/run_tests.yml) workflow does.
 
@@ -198,7 +186,7 @@ The active scripts in `src` include:
 - [**LiveInferenceOrchestrator.py**](docs/LiveInferenceOrchestrator.md): Runs live/date-range HLS inference with the multiclass
   PODS-AI model and can upload positive detections (resident/transient/humpback)
   to Azure Blob Storage and Cosmos DB.
-- [**compare_models.py**](docs/compare-models.md): Evaluates and compares fastai, orcahello, podsai (latest), and oldpodsai (deployed) models
+- [**compare_models.py**](docs/compare-models.md): Evaluates and compares orcahello, podsai (latest), and oldpodsai (deployed) models
   on the test set loaded from `output/csv/testing_60s_samples.csv` and downloaded by `download_wavs.py`.
   Abiotic samples accept water, vessel, jingle, and hum predictions as correct.
   Reports correct identifications, false positives, false negatives, and average prediction time for each model.
