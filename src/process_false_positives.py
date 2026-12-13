@@ -64,8 +64,13 @@ OTHER_TERMS = ("seal","sea lion")
 # since "humpback"/"human" would otherwise falsely match.
 HUM_TERMS = ("60hz", "60 hz", "60-hz")
 HUM_WORD_PATTERN = re.compile(r"\b(?:hum(?:s|ming|med)?|electric(?:al|ity|ally)?)\b")
+# Word-boundary version of 60Hz, so free text doesn't match inside "160 Hz".
+HUM_FREQUENCY_PATTERN = re.compile(r"\b60[\s-]?hz\b")
+# Blocks the negation gap from crossing a contrast word (e.g. "No vessel but hum...").
+_NO_HUM_GAP_WORD = r"(?!(?:but|however|except|though|yet)\b)\w+"
 NO_HUM_PATTERN = re.compile(
-    r"\b(?:no|not|nor)(?:\s+\w+){0,2}?\s+(?:hum(?:s|ming|med)?|electric(?:al|ity|ally)?|60[\s-]?hz)\b"
+    r"\b(?:no|not|nor)(?:\s+" + _NO_HUM_GAP_WORD + r"){0,2}?"
+    r"\s+(?:hum(?:s|ming|med)?|electric(?:al|ity|ally)?|60[\s-]?hz)\b"
 )
 # Priority mirrors podsai_inference.py's live prediction ordering: whale
 # species > sporadic noise (negative) > constant background noise.
@@ -140,7 +145,7 @@ def get_corrected_class(comments: str, tags: Optional[str]) -> Optional[str]:
         return "jingle"
     if any(term in text for term in HUMAN_TERMS):
         return "human"
-    if (any(term in text for term in HUM_TERMS) or HUM_WORD_PATTERN.search(text)) and not no_hum:
+    if (HUM_FREQUENCY_PATTERN.search(text) or HUM_WORD_PATTERN.search(text)) and not no_hum:
         return "hum"
     if any(term in text for term in VESSEL_TERMS) and not no_vessel:
         return "vessel"

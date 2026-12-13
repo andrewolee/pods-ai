@@ -595,6 +595,12 @@ def evaluate_model(
             result.skipped += 1
             continue
 
+        if "local_predictions" in inference_result and not inference_result["local_predictions"]:
+            # Empty means audio failed to load; predict()'s fallback label must not be scored as a match.
+            print(f"  [{display_model_type}] Error on {wav_path.name}: no segments processed")
+            result.skipped += 1
+            continue
+
         predicted_label = inference_result.get("global_prediction_label", "")
         predicted_labels = inference_result.get("global_prediction_labels")
         if not predicted_labels:
