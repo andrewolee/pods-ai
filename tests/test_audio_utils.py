@@ -277,6 +277,36 @@ def test_playlist_start_timestamp(tmp_path, sequence, has_pdt):
     assert ffmpeg_input.call_args.kwargs == {"ss": 5 if has_pdt else 3}
 
 
+def test_falls_back_to_archive_m3u8_when_live_lacks_coverage(tmp_path):
+    """node_2026 firmware trims live.m3u8 to a rolling window; archive.m3u8 has full history."""
+    start = datetime(2025, 1, 1, 0, 0, 15, tzinfo=timezone.utc)
+    folder = int(start.timestamp()) - 5
+    live_content = (
+        "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:2025-01-01T00:00:00Z\n#EXTINF:5,\nlive999.ts\n"
+    )
+    archive_content = (
+        "#EXTM3U\n"
+        "#EXT-X-PROGRAM-DATE-TIME:2025-01-01T00:00:10Z\n#EXTINF:10,\nlive000.ts\n"
+        "#EXT-X-PROGRAM-DATE-TIME:2025-01-01T00:00:20Z\n#EXTINF:10,\nlive001.ts\n"
+    )
+
+    def _load(url, **kwargs):
+        content = archive_content if url.endswith("archive.m3u8") else live_content
+        return m3u8.loads(content, uri=url, **kwargs)
+
+    with (
+        patch("audio_utils.get_all_folders", return_value=[str(folder)]),
+        patch("audio_utils.m3u8.load", side_effect=_load),
+        patch("audio_utils.scraper.download_from_url", side_effect=_write_segment) as download,
+        patch("audio_utils.ffmpeg.input", return_value="input"),
+        patch("audio_utils.ffmpeg.output", return_value="output"),
+        patch("audio_utils.ffmpeg.run"),
+    ):
+        result = download_audio_from_start_utc("node", start, str(tmp_path), 3)
+    assert result is not None
+    download.assert_called_once()
+
+
 def test_later_program_date_time_anchors_earlier_segment(tmp_path):
     start = datetime(2025, 1, 1, 0, 0, 12, tzinfo=timezone.utc)
     playlist = m3u8.loads(

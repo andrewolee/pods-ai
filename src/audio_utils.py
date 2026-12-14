@@ -372,37 +372,44 @@ def download_audio_from_start_utc(
             return None
 
         # Load candidate playlists, build their timelines, and select full coverage.
+        # Try live.m3u8 first (cheap, covers legacy and non-rolling folders); fall
+        # back to archive.m3u8 only if live.m3u8 lacks full coverage (node_2026
+        # firmware trims live.m3u8 to a rolling ~10-segment window and moves full
+        # history to archive.m3u8 instead -- see issue #620).
         selected_segments = None
         for folder in valid_folders:
-            playlist = None
-            for attempt in range(3):
-                try:
-                    playlist = m3u8.load(f"{stream_base}/hls/{folder}/live.m3u8")
-                    break
-                except Exception:
-                    if attempt < 2:
-                        time.sleep(1)
-            if playlist is None or not playlist.segments:
-                continue
+            for playlist_name in ("live.m3u8", "archive.m3u8"):
+                playlist = None
+                for attempt in range(3):
+                    try:
+                        playlist = m3u8.load(f"{stream_base}/hls/{folder}/{playlist_name}")
+                        break
+                    except Exception:
+                        if attempt < 2:
+                            time.sleep(1)
+                if playlist is None or not playlist.segments:
+                    continue
 
-            # Require one playlist to cover the entire clip without gaps or overlaps.
-            timeline = _playlist_timeline(playlist, folder)
-            selected_segments = [
-                segment for segment in timeline
-                if segment.start < end_timestamp
-                and segment.start + segment.duration > start_timestamp
-            ]
-            # Reject gaps and overlaps beyond playlist timestamp rounding tolerance.
-            if (
-                not any(segment.gap for segment in selected_segments)
-                and _segments_cover_interval(selected_segments, start_timestamp, end_timestamp)
-                and all(
-                    abs(previous.start + previous.duration - following.start) <= SEGMENT_TIMESTAMP_TOLERANCE_SECONDS
-                    for previous, following in zip(selected_segments, selected_segments[1:])
-                )
-            ):
+                # Require one playlist to cover the entire clip without gaps or overlaps.
+                timeline = _playlist_timeline(playlist, folder)
+                candidate_segments = [
+                    segment for segment in timeline
+                    if segment.start < end_timestamp
+                    and segment.start + segment.duration > start_timestamp
+                ]
+                # Reject gaps and overlaps beyond playlist timestamp rounding tolerance.
+                if (
+                    not any(segment.gap for segment in candidate_segments)
+                    and _segments_cover_interval(candidate_segments, start_timestamp, end_timestamp)
+                    and all(
+                        abs(previous.start + previous.duration - following.start) <= SEGMENT_TIMESTAMP_TOLERANCE_SECONDS
+                        for previous, following in zip(candidate_segments, candidate_segments[1:])
+                    )
+                ):
+                    selected_segments = candidate_segments
+                    break
+            if selected_segments:
                 break
-            selected_segments = None
 
         if not selected_segments:
             print(f"  Warning: No audio found for {start_time_utc}")
