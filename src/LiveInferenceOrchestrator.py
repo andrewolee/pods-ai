@@ -37,31 +37,55 @@ ORCASOUND_S3_BUCKET = "audio-orcasound-net"
 NEGATIVE_LABELS = {"abiotic", "other", "water", "vessel", "jingle", "human", "bird"}
 
 PODSAI_MODEL_ID = "davethaler/whale-call-detector"
+
+FEEDS_REQUEST_TIMEOUT_SECONDS = 10
+
+
 def get_hydro_attributes_from_feed() -> dict:
+    """Get hydrophone names and coordinates from the Orcasound feeds API.
+
+    Errors reaching the API or reading its response are logged rather than
+    raised, so the orchestrator still starts when the API is unavailable.
+
+    Returns:
+        A dict mapping each feed's node name to its id, name, longitude and
+        latitude. Longitude and latitude are None for a feed without
+        coordinates. The dict holds whatever was read before an error, and
+        is empty if nothing could be read.
+    """
     hydrophone_location_data = {}
-    """Get the API data from the Orcasound feed."""
     try:
-        response = requests.get("https://live.orcasound.net/api/json/feeds")
+        response = requests.get(
+            "https://live.orcasound.net/api/json/feeds",
+            timeout=FEEDS_REQUEST_TIMEOUT_SECONDS,
+        )
         response.raise_for_status()
-        data = response.json().get("data")
+        data = response.json().get("data") or []
         for location in data:
             attributes = location.get("attributes", {})
             node_name = attributes.get("node_name")
             name = attributes.get("name")
-            coordinates = attributes.get("location_point", {}).get("coordinates", [])
+            location_point = attributes.get("location_point") or {}
+            coordinates = location_point.get("coordinates") or []
+            longitude = None
+            latitude = None
             if len(coordinates) == 2:
-                longitude, latitude = coordinates
+                longitude = float(coordinates[0])
+                latitude = float(coordinates[1])
             hydrophone_location_data[node_name] = {
                 "id": node_name,
                 "name": name,
-                "longitude": float(longitude),
-                "latitude": float(latitude)
+                "longitude": longitude,
+                "latitude": latitude
             }
-    except requests.exceptions.HTTPError as err:
-        print(f"HTTP Error occurred: {err}")
-        # Print the raw text/JSON from the server which often contains the real error logs
-        print("Server Response context:")
-        print(response.text)
+    except requests.exceptions.RequestException as err:
+        print(f"Error getting the Orcasound feeds: {err}")
+        if err.response is not None:
+            # Print the raw text/JSON from the server which often contains the real error logs.
+            print("Server Response context:")
+            print(err.response.text)
+    except ValueError as err:
+        print(f"Invalid data from the Orcasound feeds: {err}")
     return hydrophone_location_data
 
 source_guid_to_location = get_hydro_attributes_from_feed()
