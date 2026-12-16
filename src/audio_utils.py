@@ -261,8 +261,8 @@ def download_60s_audio_from_start(
 
 FOLDER_AUDIO_OFFSET_SECONDS = 2
 FOLDER_LOOKBACK_SECONDS = 86400
-# Playlist program timestamps can be rounded to milliseconds independently of EXTINF durations.
-SEGMENT_TIMESTAMP_TOLERANCE_SECONDS = 0.001
+# Allow millisecond timestamp rounding plus one microsecond for floating-point error.
+SEGMENT_TIMESTAMP_TOLERANCE_SECONDS = 0.001001
 
 def _build_clip_id(start_time_utc: datetime) -> str:
     return start_time_utc.astimezone(PACIFIC_TZ).strftime("%Y_%m_%d_%H_%M_%S_%Z")
