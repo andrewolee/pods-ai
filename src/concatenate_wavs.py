@@ -74,9 +74,9 @@ def concatenate_wavs_with_beeps(directory: Path, output_filename: str = "concate
     # Generate beep (mono)
     beep = generate_beep(volume=0.25, duration_seconds=0.1, sample_rate=sample_rate)
     
-    # If audio is stereo, duplicate beep to both channels
-    if num_channels == 2:
-        beep = np.stack([beep, beep], axis=1)
+    # Match the output channel count.
+    if num_channels > 1:
+        beep = np.repeat(beep[:, None], num_channels, axis=1)
     
     # Concatenate all audio files with beeps
     concatenated = []
@@ -92,13 +92,20 @@ def concatenate_wavs_with_beeps(directory: Path, output_filename: str = "concate
                 print(f"  Warning: {wav_file.name} has different sample rate ({sr} Hz), skipping")
                 continue
             
-            # Ensure correct number of channels
-            if audio.ndim == 1 and num_channels == 2:
+            # Keep the existing conversions to mono and stereo.
+            channel_count = audio.shape[1] if audio.ndim > 1 else 1
+            if channel_count == 1 and num_channels == 2:
                 # Convert mono to stereo
                 audio = np.stack([audio, audio], axis=1)
-            elif audio.ndim == 2 and num_channels == 1:
-                # Convert stereo to mono
+            elif channel_count > 1 and num_channels == 1:
+                # Convert multichannel audio to mono.
                 audio = np.mean(audio, axis=1)
+            elif channel_count != num_channels:
+                print(
+                    f"  Warning: {wav_file.name} has {channel_count} channels, "
+                    f"expected {num_channels}, skipping"
+                )
+                continue
             
             if concatenated:
                 concatenated.append(beep)
