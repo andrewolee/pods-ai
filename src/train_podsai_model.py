@@ -17,16 +17,21 @@ Usage:
     python train_podsai_model.py --num_classes 9 --output_dir ./model/multiclass
 """
 
+from __future__ import annotations
+
 import argparse
 from collections import Counter
 from functools import partial
+import hashlib
 import math
 import os
 from pathlib import Path
+import sys
 from typing import Protocol
 
 import numpy as np
 import torch
+import transformers
 
 # Configure datasets to use soundfile for audio decoding BEFORE importing datasets components.
 import datasets.config
@@ -120,6 +125,45 @@ WHALE_CLASS_NAMES = {"humpback", "resident", "transient"}
 CHECKPOINT_SAVE_LIMIT = 6
 DEFAULT_MAX_PREPROCESSING_WORKERS = 8
 TRAIN_TEST_SPLIT_TEST_SIZE = 0.2
+
+
+class CheckpointSafeTrainer(Trainer):
+    """Temporarily work around https://github.com/huggingface/transformers/issues/48805."""
+
+    def _restore_checkpoint(self, checkpoint: str | Path, model: torch.nn.Module) -> None:
+        """Translate checkpoint weight names and reject incomplete or inexact restores."""
+        print(f"Restoring checkpoint with weight-name conversion: {checkpoint}")
+        restored, loading_info = AutoModelForAudioClassification.from_pretrained(
+            checkpoint, local_files_only=True, output_loading_info=True
+        )
+        if any(loading_info.values()):
+            raise RuntimeError(f"Incomplete checkpoint restore from {checkpoint}: {loading_info}")
+
+        expected = restored.state_dict()
+        model.load_state_dict(expected, strict=True)
+        for name, value in model.state_dict().items():
+            if not torch.equal(value.cpu(), expected[name]):
+                raise RuntimeError(f"Checkpoint tensor did not restore exactly: {name}")
+        print(f"Checkpoint restore verified: all {len(expected)} tensors match {checkpoint}.")
+
+    def _load_from_checkpoint(self, resume_from_checkpoint: str, model: torch.nn.Module | None = None) -> None:
+        """Restore model weights while Trainer retains optimizer, scheduler, and RNG handling."""
+        self._restore_checkpoint(
+            resume_from_checkpoint, self.model if model is None else model
+        )
+
+    def _load_best_model(self) -> None:
+        """Restore the selected best checkpoint before final evaluation or export."""
+        print(
+            f"Checkpoint selection: stopped_epoch={self.state.epoch}, "
+            f"epoch_limit={self.args.num_train_epochs}, "
+            f"best_step={self.state.best_global_step}, "
+            f"best_{self.args.metric_for_best_model}={self.state.best_metric}, "
+            f"checkpoint={self.state.best_model_checkpoint}"
+        )
+        if self.state.best_model_checkpoint is None:
+            raise RuntimeError("Training did not select a best checkpoint.")
+        self._restore_checkpoint(self.state.best_model_checkpoint, self.model)
 
 
 class FeatureExtractorProtocol(Protocol):
@@ -553,6 +597,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    print(
+        f"Training runtime: Python={sys.version.split()[0]}, "
+        f"PyTorch={torch.__version__}, Transformers={transformers.__version__}, "
+        f"CUDA_available={torch.cuda.is_available()}"
+    )
+    print(f"Torch seed before model initialization: {torch.initial_seed()}")
+    print(f"Training source SHA256: {hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}")
+
     # Set up label mappings based on num_classes.
     setup_label_mappings(args.num_classes)
 
@@ -631,7 +683,7 @@ def main() -> None:
     )
 
     # Create trainer.
-    trainer = Trainer(
+    trainer = CheckpointSafeTrainer(
         model=model,
         args=training_args,
         train_dataset=dataset["train"],

@@ -4,11 +4,113 @@
 """Unit tests for train_podsai_model.py metric selection and Hub settings."""
 
 import importlib
+from pathlib import Path
 import sys
 import types
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+
+if TYPE_CHECKING:
+    from transformers import ASTForAudioClassification
+
+
+def _import_real_checkpoint_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """Use real checkpoint loaders without downloading evaluation metrics."""
+    fake_evaluate = types.ModuleType("evaluate")
+    fake_evaluate.load = lambda _name: None
+    monkeypatch.setitem(sys.modules, "evaluate", fake_evaluate)
+    monkeypatch.delitem(sys.modules, "train_podsai_model", raising=False)
+    return importlib.import_module("train_podsai_model")
+
+
+def _make_checkpoint_model() -> "ASTForAudioClassification":
+    """Create a small AST model with the same checkpoint renaming as production."""
+    from transformers import ASTConfig, ASTForAudioClassification
+
+    return ASTForAudioClassification(ASTConfig(
+        hidden_size=8, num_hidden_layers=1, num_attention_heads=2,
+        intermediate_size=16, patch_size=4, frequency_stride=4,
+        time_stride=4, max_length=16, num_mel_bins=8, num_labels=9,
+    ))
+
+
+@pytest.mark.parametrize("restore_method", ["resume", "best"])
+@pytest.mark.parametrize("save_original_format", [True, False])
+def test_checkpoint_restore_recovers_every_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+    restore_method: str,
+    save_original_format: bool,
+) -> None:
+    """Both Trainer hooks must restore all tensors, with or without legacy names."""
+    import torch
+    from transformers import TrainingArguments
+
+    module = _import_real_checkpoint_module(monkeypatch)
+    model = _make_checkpoint_model()
+    checkpoint = tmp_path / "checkpoint"
+    model.save_pretrained(checkpoint, save_original_format=save_original_format)
+    expected = {name: value.clone() for name, value in model.state_dict().items()}
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.add_(0.25)
+    trainer = module.CheckpointSafeTrainer(
+        model=model,
+        args=TrainingArguments(
+            output_dir=str(tmp_path / "training"), use_cpu=True, report_to="none",
+            metric_for_best_model="f1",
+        ),
+    )
+    if restore_method == "resume":
+        trainer._load_from_checkpoint(str(checkpoint))
+    else:
+        trainer.state.best_model_checkpoint = str(checkpoint)
+        trainer.state.best_metric = 0.9
+        trainer.state.best_global_step = 1
+        trainer.state.epoch = 2.0
+        trainer._load_best_model()
+
+    assert all(
+        torch.equal(value, expected[name])
+        for name, value in model.state_dict().items()
+    )
+    assert f"all {len(expected)} tensors match" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("defect", ["missing", "unexpected"])
+def test_checkpoint_restore_rejects_incomplete_loads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, defect: str
+) -> None:
+    """Missing or unexpected weights must fail before changing the training model."""
+    import torch
+    from safetensors.torch import load_file, save_file
+    from transformers import TrainingArguments
+
+    module = _import_real_checkpoint_module(monkeypatch)
+    model = _make_checkpoint_model()
+    model.save_pretrained(tmp_path)
+    weights_path = str(tmp_path / "model.safetensors")
+    weights = load_file(weights_path)
+    if defect == "missing":
+        del weights["classifier.dense.bias"]
+    else:
+        weights["unused.weight"] = torch.zeros(1)
+    save_file(weights, weights_path)
+    expected = {name: value.clone() for name, value in model.state_dict().items()}
+    trainer = module.CheckpointSafeTrainer(
+        model=model,
+        args=TrainingArguments(output_dir=str(tmp_path / "training"), use_cpu=True, report_to="none"),
+    )
+
+    with pytest.raises(RuntimeError, match="Incomplete checkpoint restore"):
+        trainer._load_from_checkpoint(str(tmp_path))
+    assert all(
+        torch.equal(value, expected[name])
+        for name, value in model.state_dict().items()
+    )
 
 
 def _import_stubbed_train_module(monkeypatch):
@@ -28,6 +130,7 @@ def _import_stubbed_train_module(monkeypatch):
     fake_datasets.ClassLabel = object
 
     fake_transformers = types.ModuleType("transformers")
+    fake_transformers.__version__ = "test"
     fake_transformers.AutoFeatureExtractor = object
     fake_transformers.AutoModelForAudioClassification = object
     fake_transformers.TrainingArguments = object
@@ -48,6 +151,8 @@ def _import_stubbed_train_module(monkeypatch):
 
     fake_evaluate = types.ModuleType("evaluate")
     fake_torch = types.ModuleType("torch")
+    fake_torch.__version__ = "test"
+    fake_torch.initial_seed = lambda: 42
 
     class _FakeCuda:
         @staticmethod
@@ -197,7 +302,7 @@ def test_default_training_model_uses_spectrogram_checkpoint(monkeypatch, tmp_pat
     monkeypatch.setattr(module, "AutoFeatureExtractor", _FakeFeatureExtractor)
     monkeypatch.setattr(module, "AutoModelForAudioClassification", _FakeModel)
     monkeypatch.setattr(module, "TrainingArguments", _FakeTrainingArguments)
-    monkeypatch.setattr(module, "Trainer", _FakeTrainer)
+    monkeypatch.setattr(module, "CheckpointSafeTrainer", _FakeTrainer)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -335,7 +440,7 @@ def test_preprocessing_workers_are_capped_by_smallest_split(monkeypatch, tmp_pat
     monkeypatch.setattr(module, "AutoFeatureExtractor", _FakeFeatureExtractor)
     monkeypatch.setattr(module, "AutoModelForAudioClassification", _FakeModel)
     monkeypatch.setattr(module, "TrainingArguments", _FakeTrainingArguments)
-    monkeypatch.setattr(module, "Trainer", _FakeTrainer)
+    monkeypatch.setattr(module, "CheckpointSafeTrainer", _FakeTrainer)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -422,7 +527,7 @@ def test_training_enables_fp16_when_cuda_is_available(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "AutoFeatureExtractor", _FakeFeatureExtractor)
     monkeypatch.setattr(module, "AutoModelForAudioClassification", _FakeModel)
     monkeypatch.setattr(module, "TrainingArguments", _FakeTrainingArguments)
-    monkeypatch.setattr(module, "Trainer", _FakeTrainer)
+    monkeypatch.setattr(module, "CheckpointSafeTrainer", _FakeTrainer)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -500,7 +605,7 @@ def test_push_to_hub_uses_last_six_checkpoints(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "AutoFeatureExtractor", _FakeFeatureExtractor)
     monkeypatch.setattr(module, "AutoModelForAudioClassification", _FakeModel)
     monkeypatch.setattr(module, "TrainingArguments", _FakeTrainingArguments)
-    monkeypatch.setattr(module, "Trainer", _FakeTrainer)
+    monkeypatch.setattr(module, "CheckpointSafeTrainer", _FakeTrainer)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -716,7 +821,7 @@ def test_warmup_steps_not_warmup_ratio_passed_to_training_arguments(monkeypatch,
     monkeypatch.setattr(module, "AutoFeatureExtractor", _FakeFeatureExtractor)
     monkeypatch.setattr(module, "AutoModelForAudioClassification", _FakeModel)
     monkeypatch.setattr(module, "TrainingArguments", _FakeTrainingArgumentsStrict)
-    monkeypatch.setattr(module, "Trainer", _FakeTrainer)
+    monkeypatch.setattr(module, "CheckpointSafeTrainer", _FakeTrainer)
     monkeypatch.setattr(
         sys,
         "argv",
