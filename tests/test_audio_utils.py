@@ -145,7 +145,43 @@ def test_download_audio_crops_real_audio_to_requested_interval(tmp_path):
     assert cropped[-1] == 5000
 
 
-@pytest.mark.parametrize("second_start", ["00:00:20", "00:00:09"])
+@pytest.mark.parametrize(("first_start", "first_duration", "second_start"), [
+    ("2026-08-21T11:22:33.766-07:00", 10.005333, "2026-08-21T11:22:43.771-07:00"),
+    ("2026-08-20T12:56:13.703-07:00", 10.005356, "2026-08-20T12:56:23.709-07:00"),
+    ("2026-08-20T19:00:00.001+00:00", 10.0, "2026-08-20T19:00:10.002+00:00"),
+    ("2026-08-20T19:00:00.002+00:00", 10.0, "2026-08-20T19:00:10.001+00:00"),
+])
+def test_download_accepts_rounded_program_timestamps(
+    tmp_path: Path, first_start: str, first_duration: float, second_start: str,
+) -> None:
+    """Accept real playlist rounding and exact one-millisecond gaps and overlaps."""
+    first_timestamp = datetime.fromisoformat(first_start)
+    start = first_timestamp + timedelta(seconds=9)
+    playlist = m3u8.loads(
+        f"#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:{first_start}\n"
+        f"#EXTINF:{first_duration},\nlive000.ts\n"
+        f"#EXT-X-PROGRAM-DATE-TIME:{second_start}\n"
+        "#EXTINF:10,\nlive001.ts\n",
+        uri="https://s3-us-west-2.amazonaws.com/audio-orcasound-net/hls/live.m3u8",
+    )
+    with (
+        patch("audio_utils.get_all_folders", return_value=[str(int(first_timestamp.timestamp()))]),
+        patch("audio_utils.m3u8.load", return_value=playlist),
+        patch("audio_utils.scraper.download_from_url", side_effect=_write_segment) as download,
+        patch("audio_utils.ffmpeg.input", return_value="input") as ffmpeg_input,
+        patch("audio_utils.ffmpeg.output", return_value="output") as ffmpeg_output,
+        patch("audio_utils.ffmpeg.run"),
+    ):
+        result = download_audio_from_start_utc("rpi_sunset_bay", start, str(tmp_path), 3)
+    assert result is not None
+    assert download.call_count == 2
+    assert ffmpeg_input.call_args.kwargs == {"ss": 9}
+    ffmpeg_output.assert_called_once_with(
+        "input", result, t=3, acodec="pcm_s16le", ar=44100, ac=1
+    )
+
+
+@pytest.mark.parametrize("second_start", ["00:00:20", "00:00:09", "00:00:10.002", "00:00:09.998"])
 def test_download_rejects_timestamp_gap_or_overlap(tmp_path, second_start):
     start = datetime(2025, 1, 1, 0, 0, 8, tzinfo=timezone.utc)
     playlist = m3u8.loads(
@@ -160,7 +196,7 @@ def test_download_rejects_timestamp_gap_or_overlap(tmp_path, second_start):
         patch("audio_utils.m3u8.load", return_value=playlist),
         patch("audio_utils.scraper.download_from_url") as download,
     ):
-        assert download_audio_from_start_utc("node", start, str(tmp_path), 15) is None
+        assert download_audio_from_start_utc("node", start, str(tmp_path), 3) is None
     download.assert_not_called()
 
 
