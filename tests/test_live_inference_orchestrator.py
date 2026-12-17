@@ -5,6 +5,7 @@
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 import pytest
+import requests
 
 with patch("requests.get") as mock_feed:
     mock_feed.return_value.json.return_value = {"data": []}
@@ -206,6 +207,102 @@ def test_orcasound_attributes_pulled_from_feed(mock_get) -> None:
 
     result_dict = orchestrator.get_hydro_attributes_from_feed()
     assert result_dict["rpi_andrews_bay"]["name"] == "Andrews Bay"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        requests.exceptions.ConnectionError("Connection refused"),
+        requests.exceptions.Timeout("Read timed out"),
+    ],
+)
+@patch("LiveInferenceOrchestrator.requests.get")
+def test_feed_unreachable_returns_empty_dict(mock_get, error) -> None:
+    """A feeds API that can't be reached should not stop the orchestrator from starting."""
+    mock_get.side_effect = error
+
+    assert orchestrator.get_hydro_attributes_from_feed() == {}
+
+
+@patch("LiveInferenceOrchestrator.requests.get")
+def test_feed_http_error_returns_empty_dict(mock_get, capsys) -> None:
+    """An HTTP error should be logged with the server response and return no feeds."""
+    mock_response = Mock()
+    mock_response.text = "Service Unavailable"
+    mock_response.raise_for_status.side_effect = requests.exceptions.HTTPError(
+        "503 Server Error", response=mock_response
+    )
+    mock_get.return_value = mock_response
+
+    assert orchestrator.get_hydro_attributes_from_feed() == {}
+    assert "Service Unavailable" in capsys.readouterr().out
+
+
+@patch("LiveInferenceOrchestrator.requests.get")
+def test_feed_invalid_json_returns_empty_dict(mock_get) -> None:
+    """A response body that isn't valid JSON should return no feeds."""
+    mock_response = Mock()
+    mock_response.raise_for_status.return_value = None
+    mock_response.json.side_effect = ValueError("Expecting value")
+    mock_get.return_value = mock_response
+
+    assert orchestrator.get_hydro_attributes_from_feed() == {}
+
+
+@pytest.mark.parametrize("body", [{}, {"data": None}])
+@patch("LiveInferenceOrchestrator.requests.get")
+def test_feed_without_data_returns_empty_dict(mock_get, body) -> None:
+    """A missing or null data list should be treated as no feeds."""
+    mock_response = Mock()
+    mock_response.raise_for_status.return_value = None
+    mock_response.json.return_value = body
+    mock_get.return_value = mock_response
+
+    assert orchestrator.get_hydro_attributes_from_feed() == {}
+
+
+@patch("LiveInferenceOrchestrator.requests.get")
+def test_feed_without_coordinates_has_no_location(mock_get) -> None:
+    """A feed without coordinates should not reuse the previous feed's coordinates."""
+    mock_response = Mock()
+    mock_response.raise_for_status.return_value = None
+    mock_response.json.return_value = {
+        "data": [
+            {
+                "attributes": {
+                    "name": "Andrews Bay",
+                    "node_name": "rpi_andrews_bay",
+                    "location_point": {
+                        "coordinates": [-123.166408, 48.546653]
+                    }
+                }
+            },
+            {
+                "attributes": {
+                    "name": "New Node",
+                    "node_name": "rpi_new_node",
+                }
+            }
+        ]
+    }
+    mock_get.return_value = mock_response
+
+    result_dict = orchestrator.get_hydro_attributes_from_feed()
+    assert result_dict["rpi_andrews_bay"]["longitude"] == -123.166408
+    assert result_dict["rpi_andrews_bay"]["latitude"] == 48.546653
+    assert result_dict["rpi_new_node"]["name"] == "New Node"
+    assert result_dict["rpi_new_node"]["longitude"] is None
+    assert result_dict["rpi_new_node"]["latitude"] is None
+
+
+@patch("LiveInferenceOrchestrator.requests.get")
+def test_feed_request_uses_timeout(mock_get) -> None:
+    """The feeds request should not be able to hang startup indefinitely."""
+    mock_get.return_value.json.return_value = {"data": []}
+
+    orchestrator.get_hydro_attributes_from_feed()
+
+    assert mock_get.call_args.kwargs["timeout"] == orchestrator.FEEDS_REQUEST_TIMEOUT_SECONDS
 
 
 def test_is_positive_label_uses_multiclass_negative_set() -> None:

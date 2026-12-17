@@ -261,6 +261,8 @@ def download_60s_audio_from_start(
 
 FOLDER_AUDIO_OFFSET_SECONDS = 2
 FOLDER_LOOKBACK_SECONDS = 86400
+# Allow millisecond timestamp rounding plus one microsecond for floating-point error.
+SEGMENT_TIMESTAMP_TOLERANCE_SECONDS = 0.001001
 
 def _build_clip_id(start_time_utc: datetime) -> str:
     return start_time_utc.astimezone(PACIFIC_TZ).strftime("%Y_%m_%d_%H_%M_%S_%Z")
@@ -322,10 +324,10 @@ def _segments_cover_interval(segments, start_time: float, end_time: float) -> bo
         segment_end = segment.start + segment.duration
         if segment_end <= covered_until:
             continue
-        if segment.start > covered_until + 1e-6:
+        if segment.start > covered_until + SEGMENT_TIMESTAMP_TOLERANCE_SECONDS:
             return False
         covered_until = segment_end
-        if covered_until >= end_time - 1e-6:
+        if covered_until >= end_time - SEGMENT_TIMESTAMP_TOLERANCE_SECONDS:
             return True
     return False
 
@@ -390,12 +392,12 @@ def download_audio_from_start_utc(
                 if segment.start < end_timestamp
                 and segment.start + segment.duration > start_timestamp
             ]
-            # Reject gaps and overlaps between segments, allowing only floating-point tolerance.
+            # Reject gaps and overlaps beyond playlist timestamp rounding tolerance.
             if (
                 not any(segment.gap for segment in selected_segments)
                 and _segments_cover_interval(selected_segments, start_timestamp, end_timestamp)
                 and all(
-                    abs(previous.start + previous.duration - following.start) <= 1e-6
+                    abs(previous.start + previous.duration - following.start) <= SEGMENT_TIMESTAMP_TOLERANCE_SECONDS
                     for previous, following in zip(selected_segments, selected_segments[1:])
                 )
             ):
