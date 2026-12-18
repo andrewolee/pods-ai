@@ -37,10 +37,10 @@ namespace DatasetManager
                            30;
 
                 string timestamp = GetStartTimePSTStringForPastDays(days);
-                string result = await RunPythonAsync(@"src\process_false_negatives.py", $"--start {timestamp} --end now --output-dir output/wav/resident");
+                string result = await RunPythonAsync(@"src\process_false_negatives.py", $"--start {timestamp} --end now --output-dir output/wav/resident --no-append");
                 string? trainingCsvSection = DatasetRepository.ExtractCsvSection(
                     result,
-                    "Proposed rows for output/csv/new_manual_training_samples.csv:");
+                    "Proposed rows for output/csv/training_3s_samples.csv:");
                 List<SampleRecord> newTrainingSamples = (trainingCsvSection != null)
                     ? DatasetRepository.LoadSamplesFromText(trainingCsvSection)
                     : new();

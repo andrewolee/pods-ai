@@ -223,3 +223,10 @@ __marimo__/
 model/binary/
 model/binary_weighted/
 output/checkpoint-*/
+
+# Dataset Manager local review state
+/output/csv/pending_training_samples.csv
+/output/csv/pending_testing_samples.csv
+/output/csv/rejected_training_samples.csv
+/output/csv/rejected_testing_samples.csv
+/output/csv/.dataset-review-*.tmp

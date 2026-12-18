@@ -10,9 +10,8 @@ For each confirmed detection in the selected timeframe, this script:
 3. If PODS-AI predicts resident globally, treats it as not a false negative and skips it.
 4. Splits the WAV into segments and runs PODS-AI segment inference.
 5. Runs OrcaHello inference on each segment.
-6. Appends segments where OrcaHello predicts resident but PODS-AI does not to
-   new_manual_training_samples.csv or new_manual_testing_samples.csv with corrected class
-   "resident", avoiding duplicates.
+6. Emits segments where OrcaHello predicts resident but PODS-AI does not, and
+   appends them to the corresponding manual-samples CSV unless --no-append is set.
 """
 
 import argparse
@@ -73,6 +72,7 @@ def process_false_negatives(
     end_time: Optional[datetime] = None,
     destination_samples_path: Optional[Path] = None,
     for_training: bool = True,
+    append_to_manual_samples: bool = True,
 ) -> dict[str, int]:
     """Process confirmed machine SRKW detections in the selected timeframe."""
     summary = {
@@ -100,7 +100,9 @@ def process_false_negatives(
             print(f"No feed found with node_name '{feed_filter}'")
             return summary
 
-    existing_uris = load_existing_uris(manual_samples_path)
+    existing_uris = (
+        load_existing_uris(manual_samples_path) if append_to_manual_samples else set()
+    )
     candidate_rows = []
 
     print(f"Loading podsai model from {model_path}...")
@@ -278,14 +280,15 @@ def process_false_negatives(
     )
     summary["overlaps"] = overlaps
 
-    appended, duplicates = append_manual_samples(
-        manual_samples_path,
-        proposed_rows,
-        existing_uris,
-        fieldnames=CSV_FIELDNAMES,
-    )
-    summary["appended"] = appended
-    summary["duplicates"] += duplicates
+    if append_to_manual_samples:
+        appended, duplicates = append_manual_samples(
+            manual_samples_path,
+            proposed_rows,
+            existing_uris,
+            fieldnames=CSV_FIELDNAMES,
+        )
+        summary["appended"] = appended
+        summary["duplicates"] += duplicates
 
     print(f"Proposed rows for {destination_samples_path.as_posix()}:")
     csv_writer = csv.DictWriter(
@@ -305,9 +308,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Process confirmed machine detections, find 60-second false negatives "
-            "where PODS-AI misses resident calls, and append corrected resident "
-            "sub-segments to new_manual_training_samples.csv for the training set,"
-            "or new_manual_testing_samples.csv for the testing set."
+            "where PODS-AI misses resident calls, and optionally append corrected "
+            "resident samples to the manual-samples CSV for the selected set."
         )
     )
     parser.add_argument(
@@ -370,6 +372,11 @@ def main() -> int:
         metavar="CATEGORY",
         help="Process only detections whose PODS-AI predicted category matches this value.",
     )
+    parser.add_argument(
+        "--no-append",
+        action="store_true",
+        help="Print proposed rows without appending them to the manual-samples CSV.",
+    )
     args = parser.parse_args()
 
     start_time = parse_timestamp_pacific(args.start) if args.start else None
@@ -398,6 +405,7 @@ def main() -> int:
         start_time=start_time,
         end_time=end_time,
         for_training=(result_set == "training"),
+        append_to_manual_samples=not args.no_append,
     )
 
     print("\nSummary:")
