@@ -49,7 +49,6 @@
     <Compile Include="src\podsai_inference.py" />
     <Compile Include="src\process_false_negatives.py" />
     <Compile Include="src\process_false_positives.py" />
-    <Compile Include="src\process_testing_set_mispredictions.py" />
     <Compile Include="src\process_humpback_wavs.py" />
     <Compile Include="src\run_inference.py" />
     <Compile Include="src\spectrogram_visualizer.py" />
@@ -70,7 +69,6 @@
     <Compile Include="tests\test_podsai_inference.py" />
     <Compile Include="tests\test_process_false_negatives.py" />
     <Compile Include="tests\test_process_false_positives.py" />
-    <Compile Include="tests\test_process_testing_set_mispredictions.py" />
     <Compile Include="tests\test_spectrogram_visualizer.py" />
     <Compile Include="tests\test_run_inference.py" />
     <Compile Include="tests\test_train_podsai_model.py" />

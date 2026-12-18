@@ -34,6 +34,8 @@ namespace DatasetManager
         public ObservableCollection<SampleRecord> ProposedTestingSamples = new();
         public ObservableCollection<SampleRecord> RejectedTrainingSamples = new();
         public ObservableCollection<SampleRecord> RejectedTestingSamples = new();
+        private readonly List<SampleRecord> _unsavedTrainingAcceptances = new();
+        private readonly List<SampleRecord> _unsavedTestingAcceptances = new();
         private List<string> _trainingWavs = new();
         private List<string> _testingWavs = new();
         public ObservableCollection<StatsRow> Stats { get; } = new ObservableCollection<StatsRow>();
@@ -305,6 +307,27 @@ namespace DatasetManager
                 Environment.Exit(1);
             }
 
+            string csvPath = Path.Combine(rootPath, "output", "csv");
+            repository.RejectedTrainingSamples = new ObservableCollection<SampleRecord>(
+                LoadReviewSamples(Path.Combine(csvPath, "rejected_training_samples.csv")));
+            repository.RejectedTestingSamples = new ObservableCollection<SampleRecord>(
+                LoadReviewSamples(Path.Combine(csvPath, "rejected_testing_samples.csv")));
+            repository.ProposedTrainingSamples = LoadPendingSamples(
+                LoadReviewSamples(Path.Combine(csvPath, "pending_training_samples.csv")),
+                repository.TrainingSamples, repository.RejectedTrainingSamples);
+            repository.ProposedTestingSamples = LoadPendingSamples(
+                LoadReviewSamples(Path.Combine(csvPath, "pending_testing_samples.csv")),
+                repository.TestingSamples, repository.RejectedTestingSamples);
+
+            int conflictingTestingCount = repository.ProposedTestingSamples.Count(sample =>
+                repository.FindOverlapsIn(repository.TrainingSamples, 3, sample, 60).Any());
+            if (conflictingTestingCount > 0)
+            {
+                MessageBox.Show(
+                    $"{conflictingTestingCount} pending testing sample(s) overlap training samples. They remain in the review queue but cannot be accepted while the overlap exists.",
+                    "Overlap Detected", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+
             repository._trainingWavs = Directory.Exists(Path.Combine(rootPath, "output", "wav"))
                 ? Directory.GetFiles(Path.Combine(rootPath, "output", "wav"), "*.wav", SearchOption.AllDirectories).ToList()
                 : new List<string>();
@@ -319,6 +342,53 @@ namespace DatasetManager
             repository.ReadModelComparison();
 
             return repository;
+        }
+
+        /// <summary>
+        /// Loads review samples from the specified file.
+        /// </summary>
+        /// <remarks>Prompts the user to retry when the file cannot be read; otherwise exits while
+        /// preserving existing review files.</remarks>
+        /// <param name="path">The path to the review state file.</param>
+        /// <returns>The loaded review samples, or an empty list when the file does not exist.</returns>
+        private static List<SampleRecord> LoadReviewSamples(string path)
+        {
+            while (true)
+            {
+                try
+                {
+                    return LoadSamples(path);
+                }
+                catch (FileNotFoundException)
+                {
+                    return new List<SampleRecord>();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or CsvFormatException)
+                {
+                    var result = MessageBox.Show(
+                        $"Could not load review state from {path}. No review state has been changed. Fix the problem and retry loading this file? Select No to exit and preserve the existing files.\n\nError: {ex.Message}",
+                        "Error", MessageBoxButton.YesNo, MessageBoxImage.Error);
+                    if (result != MessageBoxResult.Yes)
+                    {
+                        Environment.Exit(1);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Restores pending samples that are neither saved nor rejected.
+        /// </summary>
+        /// <remarks>Records are identified by category, node name, and URI.</remarks>
+        private static ObservableCollection<SampleRecord> LoadPendingSamples(
+            IEnumerable<SampleRecord> pendingSamples, IEnumerable<SampleRecord> savedSamples,
+            IEnumerable<SampleRecord> rejectedSamples)
+        {
+            // A partial save may leave saved or rejected records in a pending file.
+            var excludedKeys = savedSamples.Concat(rejectedSamples)
+                .Select(sample => (sample.Category, sample.NodeName, sample.URI)).ToHashSet();
+            return new ObservableCollection<SampleRecord>(
+                pendingSamples.Where(sample => !excludedKeys.Contains((sample.Category, sample.NodeName, sample.URI))));
         }
 
         /// <summary>
@@ -354,6 +424,10 @@ namespace DatasetManager
                     MessageBoxImage.Error);
                 Environment.Exit(1);
             }
+
+            _unsavedTrainingAcceptances.Clear();
+            _unsavedTestingAcceptances.Clear();
+            SaveReviewState();
         }
 
         /// <summary>
@@ -366,6 +440,7 @@ namespace DatasetManager
             {
                 ProposedTrainingSamples.Add(sample);
             }
+            SaveReviewState();
         }
 
         /// <summary>
@@ -378,6 +453,7 @@ namespace DatasetManager
             {
                 ProposedTestingSamples.Add(sample);
             }
+            SaveReviewState();
         }
 
         /// <summary>
@@ -386,13 +462,29 @@ namespace DatasetManager
         /// <param name="testingSample">The testing sample to accept.</param>
         public void AcceptTestingSample(SampleRecord testingSample)
         {
+            var overlaps = FindOverlapsIn(
+                TrainingSamples,
+                samplesSeconds: 3,
+                sample: testingSample,
+                sampleSeconds: 60);
+            if (overlaps.Any())
+            {
+                string overlapInfo = string.Join(Environment.NewLine, overlaps.Select(o => $"Node: {o.NodeName}, Start: {o.StartTimestampUtc}, Category: {o.Category}"));
+                MessageBox.Show($"Cannot accept testing sample because it overlaps with the following training samples:\n{overlapInfo}", "Overlap Detected", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             int index = 0;
             while (index < TestingSamples.Count && CompareSamples(TestingSamples[index], testingSample) < 0)
             {
                 index++;
             }
             TestingSamples.Insert(index, testingSample);
-            ProposedTestingSamples.Remove(testingSample);
+            if (ProposedTestingSamples.Remove(testingSample))
+            {
+                _unsavedTestingAcceptances.Add(testingSample);
+            }
+            SaveReviewState();
         }
 
         /// <summary>
@@ -403,6 +495,62 @@ namespace DatasetManager
         {
             RejectedTestingSamples.Add(testingSample);
             ProposedTestingSamples.Remove(testingSample);
+            SaveReviewState();
+        }
+
+        /// <summary>
+        /// Saves the proposed, accepted, and rejected training and testing sample review state.
+        /// </summary>
+        /// <remarks>Accepted samples remain pending until their manifests have been saved.
+        /// On an I/O failure, changes remain in memory so the user can retry.</remarks>
+        private void SaveReviewState()
+        {
+            string csvPath = Path.Combine(GetRootPath(), "output", "csv");
+
+            while (true)
+            {
+                try
+                {
+                    SaveReviewSamples(RejectedTrainingSamples, Path.Combine(csvPath, "rejected_training_samples.csv"));
+                    SaveReviewSamples(RejectedTestingSamples, Path.Combine(csvPath, "rejected_testing_samples.csv"));
+                    SaveReviewSamples(ProposedTrainingSamples.Concat(_unsavedTrainingAcceptances), Path.Combine(csvPath, "pending_training_samples.csv"));
+                    SaveReviewSamples(ProposedTestingSamples.Concat(_unsavedTestingAcceptances), Path.Combine(csvPath, "pending_testing_samples.csv"));
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    var result = MessageBox.Show(
+                        $"Could not save review state. Changes remain in memory, but review files may be only partially updated. Retry now?\n\nIf you choose No, retry by making another review change or using Save before closing the app.\n\nError: {ex.Message}",
+                        "Error",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Error);
+                    if (result != MessageBoxResult.Yes)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Saves sample records atomically to the specified review dataset path.
+        /// </summary>
+        /// <remarks>Writes to a temporary file and replaces the destination only after the save
+        /// succeeds.</remarks>
+        /// <param name="samples">The sample records to save.</param>
+        /// <param name="path">The destination path for the review dataset.</param>
+        private void SaveReviewSamples(IEnumerable<SampleRecord> samples, string path)
+        {
+            string temporaryPath = Path.Combine(Path.GetDirectoryName(path)!, $".dataset-review-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                SaveSamples(samples, temporaryPath);
+                File.Move(temporaryPath, path, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temporaryPath);
+            }
         }
 
         /// <summary>
@@ -462,24 +610,30 @@ namespace DatasetManager
         /// <param name="trainingSample">The training sample to accept.</param>
         public void AcceptTrainingSample(SampleRecord trainingSample)
         {
+            // Verify there are no overlapping samples from testing samples.
+            var overlaps = FindOverlapsIn(
+                TestingSamples,
+                samplesSeconds: 60,
+                sample: trainingSample,
+                sampleSeconds: 3);
+            if (overlaps.Any())
+            {
+                string overlapInfo = string.Join(Environment.NewLine, overlaps.Select(o => $"Node: {o.NodeName}, Start: {o.StartTimestampUtc}, Category: {o.Category}"));
+                MessageBox.Show($"Cannot accept training sample because it overlaps with the following testing samples:\n{overlapInfo}", "Overlap Detected", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             int index = 0;
             while (index < TrainingSamples.Count && CompareSamples(TrainingSamples[index], trainingSample) < 0)
             {
                 index++;
             }
             TrainingSamples.Insert(index, trainingSample);
-            ProposedTrainingSamples.Remove(trainingSample);
-
-            // Remove any overlapping samples from testing samples.
-            var overlaps = FindOverlapsIn(
-                TestingSamples,
-                samplesSeconds: 60,
-                sample: trainingSample,
-                sampleSeconds: 3);
-            foreach (var overlap in overlaps)
+            if (ProposedTrainingSamples.Remove(trainingSample))
             {
-                TestingSamples.Remove(overlap);
+                _unsavedTrainingAcceptances.Add(trainingSample);
             }
+            SaveReviewState();
 
             // Refresh stats so UI shows updated counts after accepting a sample
             PopulateStats(TrainingSamples, TestingSamples, _trainingWavs, _testingWavs);
@@ -494,6 +648,7 @@ namespace DatasetManager
         {
             RejectedTrainingSamples.Add(trainingSample);
             ProposedTrainingSamples.Remove(trainingSample);
+            SaveReviewState();
         }
     }
 }

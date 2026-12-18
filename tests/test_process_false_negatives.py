@@ -147,8 +147,11 @@ class TestProcessFalseNegatives:
         assert summary["confirmed"] == 0
         mock_get_feeds.assert_called_once_with()
 
-    def test_appends_and_prints_orcahello_resident_segments_missed_by_podsai(self, tmp_path, capsys):
-        """Segments predicted resident by OrcaHello and non-resident by PODS-AI are appended."""
+    @pytest.mark.parametrize("append_to_manual_samples", [True, False])
+    def test_appends_or_prints_orcahello_resident_segments_missed_by_podsai(
+        self, tmp_path, capsys, append_to_manual_samples
+    ):
+        """Candidates can be appended or emitted for review without persistence."""
         feed = _make_feed()
         detection = OrcaHelloDetection(
             id="det_1",
@@ -163,6 +166,12 @@ class TestProcessFalseNegatives:
         segment_dir = tmp_path / "segments"
         segment_dir.mkdir(parents=True, exist_ok=True)
         manual_samples_path = tmp_path / "manual_samples.csv"
+        if not append_to_manual_samples:
+            manual_samples_path.write_text(
+                "Category,NodeName,StartTimestamp,URI,Description,Notes,Confidence\n"
+                "resident,rpi_test,2025_01_01_04_00_02_PST,https://example.com/transient,desc,manual,90.0\n",
+                encoding="utf-8",
+            )
 
         segment_rows = [
             {
@@ -231,13 +240,14 @@ class TestProcessFalseNegatives:
             summary = process_false_negatives(
                 manual_samples_path=manual_samples_path,
                 output_dir=segment_dir,
+                append_to_manual_samples=append_to_manual_samples,
             )
 
         assert summary["confirmed"] == 1
         assert summary["not_false_negative"] == 0
         assert summary["mismatched_segments"] == 2
         assert summary["wrong_whale_class_segments"] == 1
-        assert summary["appended"] == 1
+        assert summary["appended"] == (1 if append_to_manual_samples else 0)
         assert summary["duplicates"] == 0
         assert summary["overlaps"] == 1
         mock_add_samples.assert_called_once()
@@ -501,12 +511,13 @@ class TestProcessFalseNegatives:
         assert rows[0]["URI"] == "https://example.com/testing"
         assert rows[0]["Tags"] == "resident"
 
-    def test_main_routes_testing_set_to_testing_manual_csv(self, monkeypatch):
-        """The testing CLI option selects testing output and processing behavior."""
-        monkeypatch.setattr(
-            "sys.argv",
-            ["process_false_negatives.py", "--set", "testing"],
-        )
+    @pytest.mark.parametrize("no_append", [False, True])
+    def test_main_routes_testing_set_and_append_mode(self, monkeypatch, no_append):
+        """The testing set and proposal-only option reach the processor."""
+        arguments = ["process_false_negatives.py", "--set", "testing"]
+        if no_append:
+            arguments.append("--no-append")
+        monkeypatch.setattr("sys.argv", arguments)
         with patch.object(
             false_negatives_module, "process_false_negatives", return_value={}
         ) as process:
@@ -516,6 +527,7 @@ class TestProcessFalseNegatives:
             false_negatives_module.DEFAULT_MANUAL_TESTING_SAMPLES_CSV
         )
         assert process.call_args.kwargs["for_training"] is False
+        assert process.call_args.kwargs["append_to_manual_samples"] is (not no_append)
 
     @pytest.mark.parametrize(
         ("model_id", "skipped"),

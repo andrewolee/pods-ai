@@ -6,19 +6,20 @@ appends 3-second segments where OrcaHello predicts resident but PODS-AI does not
 to `output/csv/new_manual_training_samples.csv` with corrected class `resident`. Use
 `--set testing` to instead add a 60-second testing sample when PODS-AI does not
 predict resident; these rows are appended to
-`output/csv/new_manual_testing_samples.csv`. Supports `--category CATEGORY` to
-process only detections whose PODS-AI predicted category matches the provided
-value.
+`output/csv/new_manual_testing_samples.csv`. The Dataset Manager uses `--no-append`
+while candidates are awaiting review, so rejected rows are not written to either
+manual-samples CSV. Supports `--category CATEGORY` to process only detections whose
+PODS-AI predicted category matches the provided value.
 
 ```
 usage: process_false_negatives.py [-h] [--set SET] [--feed FEED] [--start YYYY_MM_DD_HH_MM_SS_PST]
                                   [--end YYYY_MM_DD_HH_MM_SS_PST|now] [--manual-samples-csv MANUAL_SAMPLES_CSV]
                                   [--output-dir OUTPUT_DIR] [--model-path MODEL_PATH]
                                   [--orcahello-model-path ORCAHELLO_MODEL_PATH] [--detections-csv DETECTIONS_CSV]
-                                  [--category CATEGORY]
+                                  [--category CATEGORY] [--no-append]
 
-Process confirmed machine detections, find 60-second false negatives where PODS-AI misses resident calls, and append
-corrected resident sub-segments or testing samples to the corresponding manual-samples CSV.
+Process confirmed machine detections, find 60-second false negatives where PODS-AI misses resident calls, and optionally
+append corrected resident sub-segments or testing samples to the corresponding manual-samples CSV.
 
 options:
   -h, --help            show this help message and exit
@@ -39,6 +40,7 @@ options:
   --detections-csv DETECTIONS_CSV
                         Path to detections.csv for add_samples.py metadata lookups.
   --category CATEGORY   Process only detections whose PODS-AI predicted category matches this value.
+  --no-append           Print proposed rows without appending them to the manual-samples CSV.
 ```
 
 For example, to find false negatives for the testing set:

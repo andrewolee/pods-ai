@@ -134,16 +134,10 @@ To add new testing samples:
 
 ## Adding Training Samples
 
-To add new training samples:
+To add new training samples for the "resident" class:
 
-1. Use [process_testing_set_mispredictions.py](docs/process-testing-set-mispredictions.md) to find
-   current testing set candidates to convert to training samples.
-2. For any candidate:
-   - Listen to the candidate 3-second samples by navigating to the bouts URI, to verify they sound reasonable.
-   - Remove the row from [testing_60s_samples.csv](docs/csv-manifests.md)
-   - Add rows to [training_3s_samples.csv](docs/csv-manifests.md).
-3. For any rows removed from the testing set, [add more testing samples](#adding-testing-samples)
-   so that the testing set does not shrink.
+1. Click on the cell in the "resident" row and the "# Training Samples" column.
+2. Click "Find more false negatives".
 
 ## Training a New Model
 
@@ -205,10 +199,6 @@ The active scripts in `src` include:
   downloading the 60-second WAV, re-running PODS-AI and OrcaHello segment inference,
   and appending segments where OrcaHello predicts resident but PODS-AI does not to
   `output/csv/new_manual_samples.csv` with corrected class `resident`.
-- [**process_testing_set_mispredictions.py**](docs/process-testing-set-mispredictions.md): Scans `output/csv/testing_60s_samples.csv`,
-  runs PODS-AI on each corresponding `output/testing-wav/<category>/...wav`, and
-  proposes `training_3s_samples.csv` rows plus `testing_60s_samples.csv` rows to
-  remove when non-adjacent high-confidence (>0.80) whale segments are found.
 - [**run_inference.py**](docs/run-inference.md): Runs a model on a wav file and prints the global prediction,
   confidence, and per-class probabilities.
 - [**export_podsai_onnx.py**](docs/export_podsai_onnx.md): Exports a PODS-AI Hugging Face AST model to ONNX for CPU inference.
@@ -288,4 +278,4 @@ To build and run the app, use Windows with the .NET 10 SDK. Initialize the `exte
 dotnet run --project DatasetManager/DatasetManager.csproj
 ```
 
-The app reads `output/csv/training_3s_samples.csv` and `output/csv/testing_60s_samples.csv`, and uses WAVs under `output/wav` and `output/testing-wav`. To run it against a repository checkout elsewhere, pass that checkout’s path after `--`. Use **Save** on the overview page to write accepted dataset changes back to the CSV files.
+The app reads `output/csv/training_3s_samples.csv` and `output/csv/testing_60s_samples.csv`, and uses WAVs under `output/wav` and `output/testing-wav`. To run it against a repository checkout elsewhere, pass that checkout’s path after `--`. Use **Save** on the overview page to write accepted dataset changes back to the CSV files. If the app closes before saving, accepted proposals return to the review queue.

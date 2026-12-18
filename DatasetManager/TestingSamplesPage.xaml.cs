@@ -72,7 +72,7 @@ namespace DatasetManager
                     sample,
                     sampleSeconds: 60).Any());
 
-            // Remove any samples that overlap any samples already the testing set to avoid duplicates.
+            // Remove any samples that overlap any samples already in the testing set to avoid duplicates.
             newTestingSamples.RemoveAll(sample =>
                 Repository.FindOverlapsIn(
                     Repository.TestingSamples,
@@ -148,7 +148,7 @@ namespace DatasetManager
                 string timestamp = GetStartTimePSTStringForPastDays(days);
                 string result = await RunPythonAsync(
                     @"src\process_false_negatives.py",
-                    $"--set testing --start {timestamp} --end now");
+                    $"--set testing --start {timestamp} --end now --no-append");
 
                 ProposeSamplesFromText(
                     result,
@@ -156,55 +156,6 @@ namespace DatasetManager
             }
 
             NavigationService?.Navigate(new AddTestingSamplesPage(Repository, Category));
-        }
-
-        /// <summary>
-        /// Handles the click event for the "Find Mispredictions" button.
-        /// If there are no proposed training samples for the current
-        /// category, it runs a Python script to process mispredictions
-        /// and proposes new training samples. Finally, it navigates to
-        /// the AddTrainingSamplesPage.
-        /// </summary>
-        /// <param name="sender">The source of the event.</param>
-        /// <param name="e">The event data.</param>
-        protected async void FindMispredictions_Click(object sender, RoutedEventArgs e)
-        {
-            if (Repository.ProposedTrainingSamples.Count(sample => sample.Category == Category) == 0)
-            {
-                var result = await RunPythonAsync(@"src\process_testing_set_mispredictions.py", $"--category {Category}");
-
-                string? trainingCsvSection = DatasetRepository.ExtractCsvSection(result, "Proposed rows for output/csv/training_3s_samples.csv:");
-                List<SampleRecord> newTrainingSamples = (trainingCsvSection != null)
-                    ? DatasetRepository.LoadSamplesFromText(trainingCsvSection)
-                    : new();
-
-                // Remove any samples that overlap any samples already in the training set to avoid duplicates.
-                newTrainingSamples.RemoveAll(sample =>
-                    Repository.FindOverlapsIn(
-                        Repository.TrainingSamples,
-                        samplesSeconds: 3,
-                        sample,
-                        sampleSeconds: 3).Any());
-
-                // Now remove any that overlap with any samples already proposed to avoid duplicates.
-                newTrainingSamples.RemoveAll(sample =>
-                    Repository.FindOverlapsIn(
-                        Repository.ProposedTrainingSamples,
-                        samplesSeconds: 3,
-                        sample,
-                        sampleSeconds: 3).Any());
-
-                // Finally, remove any that overlap with any samples already in the rejected set.
-                newTrainingSamples.RemoveAll(sample =>
-                    Repository.FindOverlapsIn(
-                        Repository.RejectedTrainingSamples,
-                        samplesSeconds: 3,
-                        sample,
-                        sampleSeconds: 3).Any());
-
-                Repository.ProposeTrainingSamples(newTrainingSamples);
-            }
-            NavigationService?.Navigate(new AddTrainingSamplesPage(Repository, Category));
         }
 
         private bool _enableUpdateTags = true;
